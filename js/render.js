@@ -1,5 +1,5 @@
 // Rendering of layers / items. Everything is vector data rendered at any scale.
-import { makeCanvas, smoothPath, polyPath, roughen } from './utils.js';
+import { makeCanvas, smoothPath, polyPath, roughen, mulberry32 } from './utils.js';
 import { drawStampShape, STAMP_MAP } from './stamps.js';
 import { renderPaper } from './paper.js';
 
@@ -17,12 +17,41 @@ function tint(src, color, alpha = 1) {
 }
 function copyCanvas(src) { const c = makeCanvas(src.width, src.height); c.getContext('2d').drawImage(src, 0, 0); return c; }
 
+// River channel: tapered, smooth shape sampled along the arc length (source -> mouth)
+export function riverCircles(it, extra = 0) {
+  const raw = it.pts.map(p => [p[0], p[1]]);
+  const w = it.size, tp = it.taper ?? 0.12;
+  if (raw.length < 2) return [[raw[0][0], raw[0][1], (w * (it.reverse ? 1 : tp) + extra) / 2]];
+  // thin the points, then round them off (Chaikin) so hand-drawn wobble becomes a smooth meander
+  const gap = Math.max(5, w * 0.35); const thin = [raw[0]];
+  for (let i = 1; i < raw.length - 1; i++) { const q = thin[thin.length - 1]; if (Math.hypot(raw[i][0] - q[0], raw[i][1] - q[1]) >= gap) thin.push(raw[i]); }
+  thin.push(raw[raw.length - 1]);
+  const sp = smoothPts(thin, 4);
+  const cum = [0]; for (let i = 1; i < sp.length; i++) cum.push(cum[i - 1] + Math.hypot(sp[i][0] - sp[i - 1][0], sp[i][1] - sp[i - 1][1]));
+  const total = cum[cum.length - 1] || 1;
+  const step = Math.max(0.5, w * tp / 6, total / 14000);
+  const out = []; let j = 1; const rng = mulberry32(it.seed || 1);
+  const ph1 = rng() * 6.28, ph2 = rng() * 6.28;
+  for (let d = 0; d <= total + 1e-6; d += step) {
+    while (j < cum.length - 1 && cum[j] < d) j++;
+    const a = sp[j - 1], b = sp[j]; const seg = cum[j] - cum[j - 1] || 1; const f = Math.min(1, Math.max(0, (d - cum[j - 1]) / seg));
+    let t = d / total; if (it.reverse) t = 1 - t;
+    const wid = (tp + (1 - tp) * Math.pow(t, 0.85)) * w * (1 + 0.07 * Math.sin(d / (w * 2.2) + ph1) * Math.sin(d / (w * 5.3) + ph2));
+    out.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, (wid + extra) / 2]);
+  }
+  return out;
+}
+export function pathRiver(g, it, extra = 0) {
+  g.beginPath(); for (const [x, y, r] of riverCircles(it, extra)) { g.moveTo(x + r, y); g.arc(x, y, Math.max(0.2, r), 0, Math.PI * 2); } g.fill();
+}
+
 export function buildLandMask(items, W, H, s) {
   const m = makeCanvas(W, H); const g = m.getContext('2d');
   g.setTransform(s, 0, 0, s, 0, 0); g.lineCap = 'round'; g.lineJoin = 'round';
   for (const it of items) {
     g.globalCompositeOperation = it.mode === 'erase' ? 'destination-out' : 'source-over';
     g.fillStyle = g.strokeStyle = '#000';
+    if (it.shape === 'river') { pathRiver(g, it); continue; }
     if (it.shape === 'poly' || it.shape === 'lasso') {
       const pts = roughen(it.pts.map(p => [p[0], p[1]]), it.rough || 0, it.seed || 1, true, 6);
       g.beginPath(); polyPath(g, pts, true); g.fill();
@@ -34,34 +63,40 @@ export function buildLandMask(items, W, H, s) {
   return m;
 }
 
-export function renderLand(mask, L, s) {
+export function renderLand(mask, L, s, baseMask) {
   const W = mask.width, H = mask.height;
   const out = makeCanvas(W, H); const o = out.getContext('2d');
   const cw = (L.coastWidth || 0) * s;
   const maxR = cw + (L.rings || 0) * L.ringGap * s + L.ringWidth * s;
   const maxStep = Math.max(1.5, maxR / 18);
-  let A = copyCanvas(mask), B = makeCanvas(W, H); let cur = 0;
-  const grow = (r) => {
-    while (cur < r - 0.01) {
-      const step = Math.min(maxStep, r - cur); const g = B.getContext('2d');
-      g.clearRect(0, 0, W, H); g.drawImage(A, 0, 0);
-      for (let k = 0; k < 12; k++) { const a = k * Math.PI / 6; g.drawImage(A, Math.cos(a) * step, Math.sin(a) * step); }
-      [A, B] = [B, A]; cur += step;
-    }
+  const mkGrower = (m) => {
+    const st = { A: copyCanvas(m), B: makeCanvas(W, H), cur: 0 };
+    st.grow = (r) => {
+      while (st.cur < r - 0.01) {
+        const step = Math.min(maxStep, r - st.cur); const g = st.B.getContext('2d');
+        g.clearRect(0, 0, W, H); g.drawImage(st.A, 0, 0);
+        for (let k = 0; k < 12; k++) { const a = k * Math.PI / 6; g.drawImage(st.A, Math.cos(a) * step, Math.sin(a) * step); }
+        [st.A, st.B] = [st.B, st.A]; st.cur += step;
+      }
+    };
+    return st;
   };
+  const gc = mkGrower(mask);
+  // ripple rings follow the sea coast only (base mask = land without river channels)
+  const gr = baseMask ? mkGrower(baseMask) : gc;
   if (L.glow) {
     const gl = tint(mask, L.glowColor);
     o.save(); o.filter = `blur(${Math.max(1, L.glowSize * s * 0.5)}px)`; o.globalAlpha = 0.9; o.drawImage(gl, 0, 0); o.drawImage(gl, 0, 0); o.restore();
   }
-  if (cw > 0) {
-    grow(cw); const ring = tint(A, L.coastColor); const rg = ring.getContext('2d'); rg.globalCompositeOperation = 'destination-out'; rg.drawImage(mask, 0, 0); o.drawImage(ring, 0, 0);
-  }
   const n = L.rings || 0;
   for (let k = 1; k <= n; k++) {
     const rc = cw + k * L.ringGap * s; const half = Math.max(0.5, L.ringWidth * s / 2);
-    grow(rc - half); const inner = copyCanvas(A); grow(rc + half);
-    const R = tint(A, L.ringColor); const rg = R.getContext('2d'); rg.globalCompositeOperation = 'destination-out'; rg.drawImage(inner, 0, 0);
+    gr.grow(rc - half); const inner = copyCanvas(gr.A); gr.grow(rc + half);
+    const R = tint(gr.A, L.ringColor); const rg = R.getContext('2d'); rg.globalCompositeOperation = 'destination-out'; rg.drawImage(inner, 0, 0); if (baseMask) rg.drawImage(baseMask, 0, 0);
     o.globalAlpha = (L.ringAlpha ?? 0.7) * (1 - (k - 1) / n * (L.ringFade ?? 0.7)); o.drawImage(R, 0, 0); o.globalAlpha = 1;
+  }
+  if (cw > 0) {
+    gc.grow(cw); const ring = tint(gc.A, L.coastColor); const rg = ring.getContext('2d'); rg.globalCompositeOperation = 'destination-out'; rg.drawImage(mask, 0, 0); o.drawImage(ring, 0, 0);
   }
   // land fill
   if (L.alpha > 0) { o.globalAlpha = L.alpha; o.drawImage(tint(mask, L.color), 0, 0); o.globalAlpha = 1; }
@@ -209,8 +244,9 @@ export function renderLayerContents(layer, doc, W, H, s, landCache) {
       const L = layer.land || LAND_DEFAULTS[doc.style] || LAND_DEFAULTS.ink;
       let img;
       const sig = JSON.stringify(L) + '|' + landItems.map(i => i.id).join(',') + '|' + W;
+      const hasRiver = landItems.some(i => i.shape === 'river');
       if (landCache && landCache.sig === sig) img = landCache.img;
-      else { img = renderLand(buildLandMask(landItems, W, H, s), L, s); if (landCache) { landCache.sig = sig; landCache.img = img; } }
+      else { img = renderLand(buildLandMask(landItems, W, H, s), L, s, hasRiver ? buildLandMask(landItems.filter(i => i.shape !== 'river'), W, H, s) : null); if (landCache) { landCache.sig = sig; landCache.img = img; } }
       ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(img, 0, 0); ctx.restore();
       continue;
     }

@@ -1,7 +1,7 @@
 import { uid, clamp, makeCanvas, r1, downloadBlob, readFileAs, mulberry32 } from './utils.js';
 import { STAMPS, STAMP_MAP, CATEGORIES, stampThumb, PALETTES } from './stamps.js';
 import { renderPaper, PAPERS, PAPER_KEYS, paperBaseColor } from './paper.js';
-import { renderLayerContents, renderDocument, drawStroke, drawStamp, itemBox, imageCache, LAND_DEFAULTS } from './render.js';
+import { renderLayerContents, renderDocument, drawStroke, drawStamp, itemBox, imageCache, LAND_DEFAULTS, pathRiver } from './render.js';
 import { t, setLang, getLang, applyI18n, stampName } from './i18n.js';
 import * as store from './store.js';
 
@@ -24,7 +24,7 @@ const defaultsOpts = () => ({
   land: { size: 90, mode: 'add', shape: 'brush', rough: 0.35 },
   water: { size: 160, opacity: 0.35, color: THEME_TOOL_COLORS.ink.water, soft: 0.18 },
   eraser: { size: 50, opacity: 1 },
-  river: { size: 10, opacity: 1, color: THEME_TOOL_COLORS.ink.river, reverse: false },
+  river: { size: 10, opacity: 1, color: THEME_TOOL_COLORS.ink.river, reverse: false, mode: 'channel', chSize: 46, taper: 0.1 },
   road: { size: 4, opacity: 1, color: THEME_TOOL_COLORS.ink.road, roadStyle: 'dashed' },
   stamp: { key: 'mtn-peak', size: 1, scatter: false, density: 0.5, jitter: 0.3, mix: true, cat: 'mountains' },
   text: { font: 'EB Garamond', size: 70, color: THEME_TOOL_COLORS.ink.text, halo: true, haloColor: THEME_TOOL_COLORS.ink.halo, bold: false, italic: false, curve: 0, spacing: 0.04 },
@@ -132,7 +132,7 @@ function drawOverlay(g, d) {
   if (!hover) return;
   const brushTools = { pen: 1, land: 1, water: 1, eraser: 1, river: 1, road: 1 };
   if (brushTools[tool] && !(tool === 'land' && opts.land.shape === 'lasso')) {
-    const r = opts[tool].size / 2; g.strokeStyle = '#fff'; g.lineWidth = 1 * px; g.beginPath(); g.arc(hover[0], hover[1], Math.max(r, 2 * px), 0, 7); g.stroke();
+    const r = toolSize() / 2; g.strokeStyle = '#fff'; g.lineWidth = 1 * px; g.beginPath(); g.arc(hover[0], hover[1], Math.max(r, 2 * px), 0, 7); g.stroke();
     g.strokeStyle = '#000'; g.beginPath(); g.arc(hover[0], hover[1], Math.max(r, 2 * px) + px, 0, 7); g.stroke();
   }
   if (tool === 'stamp' && !live) {
@@ -141,6 +141,7 @@ function drawOverlay(g, d) {
   }
 }
 
+const toolSize = () => (tool === 'river' && opts.river.mode === 'channel' ? opts.river.chSize : opts[tool].size);
 // ---------------- items ----------------
 function findItem(id) { for (const l of doc.layers) { const it = l.items.find(i => i.id === id); if (it) return it; } return null; }
 function findItemLayer(id) { return doc.layers.find(l => l.items.some(i => i.id === id)); }
@@ -214,7 +215,8 @@ function onDown(e) {
     else select(null, null);
     return;
   }
-  const layer = activeLayer();
+  const channel = tool === 'river' && opts.river.mode === 'channel';
+  const layer = channel ? (doc.layers.find(l => l.role === 'land') || activeLayer()) : activeLayer();
   if (!layer.visible || layer.locked) { toast(layer.locked ? '🔒 ' + layer.name : '👁 ' + layer.name); return; }
   if (tool === 'text') {
     const hit = hitTest(x, y);
@@ -239,6 +241,8 @@ function onDown(e) {
     const mode = e.altKey ? (opts.land.mode === 'add' ? 'erase' : 'add') : opts.land.mode;
     item = { id: uid(), type: 'land', mode, shape: opts.land.shape, size: opts.land.size, rough: opts.land.rough, seed: Math.floor(Math.random() * 1e6), pts: [[r1(x), r1(y)]] };
     if (opts.land.shape === 'lasso') { live = { kind: 'lasso', item, layerId: layer.id }; requestDraw(); return; }
+  } else if (channel) {
+    item = { id: uid(), type: 'land', mode: 'erase', shape: 'river', size: opts.river.chSize, taper: opts.river.taper, reverse: opts.river.reverse, seed: Math.floor(Math.random() * 1e6), pts: [[r1(x), r1(y)]] };
   } else {
     const o = opts[tool];
     item = { id: uid(), type: 'stroke', tool, size: o.size, opacity: o.opacity, color: o.color, pts: [[r1(x), r1(y), p]] };
@@ -255,7 +259,13 @@ function liveStrokeRender() {
   const c = caches.get(live.layerId); const g = c.canvas.getContext('2d'); const ws = workScale();
   g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1; g.clearRect(0, 0, c.canvas.width, c.canvas.height); g.drawImage(live.base, 0, 0);
   const it = live.item;
-  if (it.type === 'land') {
+  if (it.type === 'land' && it.shape === 'river') {
+    // quick preview: ink banks, then carve the pale channel
+    const L = layerById(live.layerId).land || LAND_DEFAULTS[doc.style];
+    g.save(); g.setTransform(ws, 0, 0, ws, 0, 0);
+    g.fillStyle = L.coastColor; pathRiver(g, it, 2 * (L.coastWidth || 0));
+    g.globalCompositeOperation = 'destination-out'; g.fillStyle = '#000'; pathRiver(g, it, 0); g.restore();
+  } else if (it.type === 'land') {
     const L = layerById(live.layerId).land || LAND_DEFAULTS[doc.style];
     g.save(); g.setTransform(ws, 0, 0, ws, 0, 0); g.lineCap = g.lineJoin = 'round'; g.lineWidth = it.size;
     if (it.mode === 'erase') { g.globalCompositeOperation = 'destination-out'; g.strokeStyle = '#000'; } else { g.strokeStyle = L.color; g.globalAlpha = Math.max(0.6, L.alpha); }
@@ -375,7 +385,13 @@ function buildOptbar() {
   if (tool === 'pen') { ob.append(ctlRange(t('size'), o, 'size', 1, 60, 0.5, sv), ctlRange(t('opacity'), o, 'opacity', 0.05, 1, 0.01, sv), ctlColor(t('color'), o, 'color', sv), ctlCheck(t('pressure'), o, 'pressure', sv)); }
   if (tool === 'water') { ob.append(ctlRange(t('size'), o, 'size', 10, maxSize, 1, sv), ctlRange(t('opacity'), o, 'opacity', 0.05, 1, 0.01, sv), ctlRange(t('soft'), o, 'soft', 0, 0.5, 0.01, sv), ctlColor(t('color'), o, 'color', sv), ctlButton(t('fillLayer'), () => { const l = activeLayer(); if (l.locked) return; l.items.unshift({ id: uid(), type: 'fill', color: o.color, opacity: Math.min(1, o.opacity * 1.6) }); markDirty(l); pushHistory(); })); }
   if (tool === 'eraser') { ob.append(ctlRange(t('size'), o, 'size', 2, maxSize, 1, sv), ctlRange(t('opacity'), o, 'opacity', 0.05, 1, 0.01, sv)); }
-  if (tool === 'river') { ob.append(ctlRange(t('size'), o, 'size', 1, 60, 0.5, sv), ctlRange(t('opacity'), o, 'opacity', 0.05, 1, 0.01, sv), ctlColor(t('color'), o, 'color', sv), ctlCheck(t('reverse'), o, 'reverse', sv)); }
+  if (tool === 'river') {
+    ob.append(ctlSeg(o, 'mode', [['channel', t('r_channel')], ['stream', t('r_stream')]], () => { sv(); buildOptbar(); requestDraw(); }));
+    if (o.mode === 'channel') {
+      ob.append(ctlRange(t('size'), o, 'chSize', 4, 160, 1, sv), ctlRange(t('taper'), o, 'taper', 0.03, 1, 0.01, sv), ctlCheck(t('reverse'), o, 'reverse', sv));
+      const n = document.createElement('span'); n.className = 'note'; n.textContent = t('r_note'); ob.append(n);
+    } else ob.append(ctlRange(t('size'), o, 'size', 1, 60, 0.5, sv), ctlRange(t('opacity'), o, 'opacity', 0.05, 1, 0.01, sv), ctlColor(t('color'), o, 'color', sv), ctlCheck(t('reverse'), o, 'reverse', sv));
+  }
   if (tool === 'road') { ob.append(ctlRange(t('size'), o, 'size', 1, 30, 0.5, sv), ctlColor(t('color'), o, 'color', sv), ctlSeg(o, 'roadStyle', [['dashed', t('dashed')], ['dotted', t('dotted')], ['double', t('double')], ['solid', t('solid')]], sv)); }
   if (tool === 'land') {
     ob.append(ctlSeg(o, 'mode', [['add', t('add')], ['erase', t('erase')]], sv), ctlSeg(o, 'shape', [['brush', t('brush')], ['lasso', t('lasso')]], () => { sv(); buildOptbar(); }));
@@ -673,7 +689,7 @@ window.addEventListener('keydown', (e) => {
   if (k === 'delete' || k === 'backspace') { deleteSelected(); return; }
   const map = { v: 'select', h: 'hand', p: 'pen', b: 'pen', l: 'land', w: 'water', e: 'eraser', r: 'river', d: 'road', s: 'stamp', t: 'text' };
   if (map[k]) { setTool(map[k]); return; }
-  if (k === '[' || k === ']') { const o = opts[tool]; if (o && o.size != null && tool !== 'stamp') { o.size = Math.max(1, Math.round(o.size * (k === ']' ? 1.2 : 1 / 1.2))); saveOpts(); buildOptbar(); requestDraw(); } return; }
+  if (k === '[' || k === ']') { const o = opts[tool]; if (o && o.size != null && tool !== 'stamp') { const key = tool === 'river' && o.mode === 'channel' ? 'chSize' : 'size'; o[key] = Math.max(1, Math.round(o[key] * (k === ']' ? 1.2 : 1 / 1.2))); saveOpts(); buildOptbar(); requestDraw(); } return; }
   if (k === '0') { fitView(); return; }
   if (k === '+' || k === '=') { const r = view$.getBoundingClientRect(); zoomAt(r.width / 2, r.height / 2, 1.25); }
   if (k === '-') { const r = view$.getBoundingClientRect(); zoomAt(r.width / 2, r.height / 2, 0.8); }

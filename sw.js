@@ -1,5 +1,5 @@
 // Service worker: precaches the whole app so it works fully offline.
-const VERSION = 'fmap-bb46b72f9e';
+const VERSION = 'fmap-e0d2655918';
 const ASSETS = [
   './',
   './index.html',
