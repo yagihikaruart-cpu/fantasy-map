@@ -1,0 +1,72 @@
+:root{--bg:#1f1d1b;--panel:#2c2926;--panel2:#363230;--line:#46403b;--text:#ece4d6;--muted:#a99f90;--accent:#c9a45c;--accent2:#e2c487;--sel:#4b6f72}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:13px/1.35 "Philosopher",system-ui,sans-serif;overflow:hidden}
+button,select,input{font:inherit;color:var(--text)}
+button{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:4px 9px;cursor:pointer;white-space:nowrap}
+button:hover{border-color:var(--accent)}
+button.accent{background:#6b5124;border-color:var(--accent)}
+button.on{background:var(--sel);border-color:#86b3b6}
+button.install{background:#3f5f3d;border-color:#7fb07a}
+select,input[type=text],input[type=number]{background:#1c1a18;border:1px solid var(--line);border-radius:5px;padding:3px 6px}
+input[type=number]{width:78px}
+input[type=range]{accent-color:var(--accent);width:110px}
+input[type=color]{width:30px;height:24px;border:1px solid var(--line);border-radius:4px;background:none;padding:0}
+#topbar{height:46px;display:flex;align-items:center;gap:10px;padding:0 10px;background:var(--panel);border-bottom:1px solid var(--line)}
+#topbar .brand{display:flex;align-items:center;gap:7px;font-family:"Cinzel Decorative","Cinzel",serif;font-weight:700;color:var(--accent2);font-size:14px;white-space:nowrap}
+#topbar .brand img{width:28px;height:28px}
+#topbar .group{display:flex;gap:4px;align-items:center;padding-left:8px;border-left:1px solid var(--line)}
+#topbar label{display:flex;gap:5px;align-items:center;color:var(--muted)}
+.spacer{flex:1}
+#main{display:flex;height:calc(100% - 46px)}
+#toolbar{width:50px;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding:6px 0;gap:4px;overflow-y:auto}
+#toolbar button{width:38px;height:38px;padding:0;display:grid;place-items:center}
+#toolbar button svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+#toolbar hr{width:30px;border:0;border-top:1px solid var(--line);margin:3px 0}
+#center{flex:1;display:flex;flex-direction:column;min-width:0}
+#optbar{min-height:40px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:5px 10px;background:var(--panel2);border-bottom:1px solid var(--line)}
+#optbar label,.row label{display:flex;align-items:center;gap:5px;color:var(--muted)}
+#optbar .ttl{font-weight:700;color:var(--accent2)}
+#optbar .val{color:var(--text);min-width:26px;text-align:right}
+#stage{flex:1;position:relative;overflow:hidden;background:#15110f;background-image:radial-gradient(#ffffff08 1px,transparent 1px);background-size:18px 18px;touch-action:none}
+#view{position:absolute;inset:0;width:100%;height:100%}
+#status{height:24px;display:flex;gap:18px;align-items:center;padding:0 10px;background:var(--panel);border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+#stMsg{color:var(--accent2)}
+#side{width:300px;background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;overflow:hidden}
+.panel{border-bottom:1px solid var(--line);padding:6px 8px;display:flex;flex-direction:column;gap:6px;min-height:0}
+.panel h3{margin:0;font:700 12px "Cinzel",serif;letter-spacing:.08em;text-transform:uppercase;color:var(--accent2)}
+#pStamps{flex:1 1 46%}
+#pProps{flex:0 0 auto;max-height:32%;overflow-y:auto}
+#pLayers{flex:1 1 30%}
+#stampCats{display:flex;flex-wrap:wrap;gap:3px}
+#stampCats button{font-size:11px;padding:2px 6px}
+#stampGrid{flex:1;overflow-y:auto;display:grid;grid-template-columns:repeat(4,1fr);gap:4px;align-content:start;min-height:80px}
+#stampGrid .st{aspect-ratio:1;border:1px solid var(--line);border-radius:6px;padding:2px;cursor:pointer;display:grid;place-items:center;position:relative}
+#stampGrid .st canvas,#stampGrid .st img{width:100%;height:100%;object-fit:contain}
+#stampGrid .st.on{border-color:var(--accent2);box-shadow:0 0 0 2px #c9a45c66}
+#stampGrid .st .x{position:absolute;top:-4px;right:-4px;width:16px;height:16px;border-radius:8px;padding:0;font-size:10px;line-height:14px}
+#stampGrid .empty{grid-column:1/-1;color:var(--muted);font-size:12px;padding:8px}
+#stampOpts{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center}
+.row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.row.tight{gap:3px}
+.row.end{justify-content:flex-end;margin-top:10px}
+#layerList{list-style:none;margin:0;padding:0;overflow-y:auto;flex:1;display:flex;flex-direction:column-reverse;justify-content:flex-end}
+#layerList li{display:flex;align-items:center;gap:4px;padding:4px 5px;border:1px solid transparent;border-radius:6px;cursor:pointer}
+#layerList li.on{background:var(--sel);border-color:#86b3b6}
+#layerList li .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#layerList li button{padding:0 4px;height:22px;font-size:12px;background:none;border-color:transparent}
+#layerList li button.off{opacity:.35}
+#layerList li input{flex:1;min-width:0}
+#propsBody{display:flex;flex-direction:column;gap:6px}
+#propsBody .note,.note{color:var(--muted);font-size:12px;margin:0}
+#propsBody textarea{width:100%;min-height:46px;background:#1c1a18;color:var(--text);border:1px solid var(--line);border-radius:5px;font:inherit;padding:4px}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--accent);border-radius:10px;min-width:380px;max-width:560px}
+dialog::backdrop{background:#0008}
+dialog h2{margin:0 0 10px;font:700 16px "Cinzel",serif;color:var(--accent2)}
+dialog .row{margin:6px 0}
+#paperGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+#paperGrid .pp{border:2px solid var(--line);border-radius:6px;cursor:pointer;overflow:hidden;font-size:11px;text-align:center}
+#paperGrid .pp canvas{display:block;width:100%;height:64px}
+#paperGrid .pp.on{border-color:var(--accent2)}
+#toast{position:fixed;left:50%;bottom:40px;transform:translateX(-50%);background:#000c;color:#fff;padding:8px 14px;border-radius:8px;opacity:0;pointer-events:none;transition:opacity .25s;max-width:70vw;text-align:center;z-index:9}
+#toast.show{opacity:1}
+@media (max-width:1100px){#topbar .brand span{display:none}#side{width:250px}}

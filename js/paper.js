@@ -1,0 +1,87 @@
+// Procedural paper textures (deterministic by seed). Nothing is loaded from images.
+import { mulberry32, makeCanvas } from './utils.js';
+
+export const PAPERS = {
+  parchment: { base: '#ead6ab', blot: [150, 110, 55], blotA: 0.22, vign: [110, 72, 30], vignA: 0.42, fibers: 0.10, stains: 2, grain: 0.07 },
+  aged:      { base: '#dcc08b', blot: [120, 82, 36], blotA: 0.30, vign: [80, 50, 20], vignA: 0.62, fibers: 0.14, stains: 7, grain: 0.09 },
+  vellum:    { base: '#f2e7cd', blot: [190, 160, 110], blotA: 0.12, vign: [150, 115, 70], vignA: 0.22, fibers: 0.07, stains: 0, grain: 0.05 },
+  cream:     { base: '#f6efdc', blot: [210, 190, 150], blotA: 0.14, vign: [190, 165, 120], vignA: 0.20, fibers: 0.05, stains: 0, grain: 0.04 },
+  mint:      { base: '#eaf1e2', blot: [170, 200, 170], blotA: 0.16, vign: [140, 170, 140], vignA: 0.20, fibers: 0.04, stains: 0, grain: 0.04 },
+  linen:     { base: '#efe7d3', blot: [190, 170, 130], blotA: 0.10, vign: [150, 125, 85], vignA: 0.18, fibers: 0.02, stains: 0, grain: 0.05, weave: true },
+  white:     { base: '#fbfaf5', blot: [200, 195, 185], blotA: 0.04, vign: [0, 0, 0], vignA: 0, fibers: 0.02, stains: 0, grain: 0.03 },
+  none:      { none: true }
+};
+export const PAPER_KEYS = Object.keys(PAPERS);
+
+function hexToRgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+
+function blotchCanvas(cols, rows, rgb, maxA, rng) {
+  const c = makeCanvas(cols, rows); const g = c.getContext('2d');
+  const img = g.createImageData(cols, rows);
+  for (let i = 0; i < cols * rows; i++) { const v = rng(); img.data[i * 4] = rgb[0]; img.data[i * 4 + 1] = rgb[1]; img.data[i * 4 + 2] = rgb[2]; img.data[i * 4 + 3] = Math.floor(Math.pow(v, 2.2) * 255 * maxA); }
+  g.putImageData(img, 0, 0); return c;
+}
+let grainTile = null;
+function getGrain() {
+  if (grainTile) return grainTile;
+  const n = 256; const c = makeCanvas(n, n); const g = c.getContext('2d'); const img = g.createImageData(n, n); const r = mulberry32(99);
+  for (let i = 0; i < n * n; i++) { const v = r() < 0.5 ? 0 : 255; img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = v; img.data[i * 4 + 3] = Math.floor(r() * 255); }
+  g.putImageData(img, 0, 0); grainTile = c; return c;
+}
+
+// Draw paper into ctx sized W x H pixels, for a document docW wide (keeps texture scale consistent between view and export)
+export function renderPaper(ctx, W, H, paper, docW) {
+  const T = PAPERS[paper.type] || PAPERS.parchment;
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (T.none) { ctx.restore(); return; }
+  const s = W / docW; const rng = mulberry32(paper.seed || 1);
+  ctx.fillStyle = paper.color || T.base; ctx.fillRect(0, 0, W, H);
+  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+  // multi-octave blotches
+  const aspect = H / W;
+  for (const [cells, a] of [[5, 1], [11, 0.8], [26, 0.55], [70, 0.35]]) {
+    const bc = blotchCanvas(cells, Math.max(2, Math.round(cells * aspect)), T.blot, T.blotA * a, rng);
+    ctx.drawImage(bc, -W * 0.05, -H * 0.05, W * 1.1, H * 1.1);
+  }
+  // lighter clouds
+  const lc = blotchCanvas(9, Math.max(2, Math.round(9 * aspect)), [255, 250, 235], 0.35, rng); ctx.drawImage(lc, -W * 0.05, -H * 0.05, W * 1.1, H * 1.1);
+  // grain
+  const pat = ctx.createPattern(getGrain(), 'repeat');
+  const gs = Math.max(0.5, s * 1.6); pat.setTransform(new DOMMatrix([gs, 0, 0, gs, 0, 0]));
+  ctx.globalAlpha = T.grain; ctx.fillStyle = pat; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1;
+  // linen weave
+  if (T.weave) {
+    ctx.globalAlpha = 0.06; ctx.strokeStyle = '#6b5a3a'; ctx.lineWidth = Math.max(0.5, 1.2 * s);
+    const step = 5 * s; ctx.beginPath();
+    for (let x = 0; x < W; x += step) { ctx.moveTo(x + rng() * step * 0.3, 0); ctx.lineTo(x, H); }
+    for (let y = 0; y < H; y += step) { ctx.moveTo(0, y); ctx.lineTo(W, y + rng() * step * 0.3); }
+    ctx.stroke(); ctx.globalAlpha = 1;
+  }
+  // fibres
+  const docH = H / s; const nf = Math.floor(docW * docH / 9000 * T.fibers * 10);
+  ctx.strokeStyle = `rgba(${T.blot.join(',')},0.35)`; ctx.lineWidth = Math.max(0.4, 0.9 * s); ctx.beginPath();
+  for (let i = 0; i < nf; i++) { const x = rng() * W, y = rng() * H, l = (8 + rng() * 30) * s, a = rng() * Math.PI; ctx.moveTo(x, y); ctx.quadraticCurveTo(x + Math.cos(a) * l * 0.5 + (rng() - 0.5) * 6 * s, y + Math.sin(a) * l * 0.5, x + Math.cos(a) * l, y + Math.sin(a) * l); }
+  ctx.globalAlpha = Math.min(1, T.fibers * 6); ctx.stroke(); ctx.globalAlpha = 1;
+  // stains (rings)
+  for (let i = 0; i < T.stains; i++) {
+    const x = rng() * W, y = rng() * H, r = (0.04 + rng() * 0.12) * W;
+    const g = ctx.createRadialGradient(x, y, r * 0.2, x, y, r);
+    g.addColorStop(0, `rgba(${T.blot.join(',')},0.05)`); g.addColorStop(0.85, `rgba(${T.blot.join(',')},0.10)`); g.addColorStop(0.95, `rgba(${T.blot.join(',')},0.13)`); g.addColorStop(1, `rgba(${T.blot.join(',')},0)`);
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+  // vignette / burnt edges
+  if (T.vignA > 0) {
+    const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.hypot(W, H) * 0.56);
+    g.addColorStop(0, `rgba(${T.vign.join(',')},0)`); g.addColorStop(0.7, `rgba(${T.vign.join(',')},${T.vignA * 0.35})`); g.addColorStop(1, `rgba(${T.vign.join(',')},${T.vignA})`);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    const e = Math.min(W, H) * 0.02;
+    for (const [x0, y0, x1, y1] of [[0, 0, e, 0], [W, 0, W - e, 0], [0, 0, 0, e], [0, H, 0, H - e]]) {
+      const lg = ctx.createLinearGradient(x0, y0, x1, y1); lg.addColorStop(0, `rgba(${T.vign.join(',')},${T.vignA * 0.6})`); lg.addColorStop(1, `rgba(${T.vign.join(',')},0)`);
+      ctx.fillStyle = lg; ctx.fillRect(0, 0, W, H);
+    }
+  }
+  ctx.restore();
+}
+
+export function paperBaseColor(paper) { const T = PAPERS[paper.type] || PAPERS.parchment; return paper.color || T.base || '#ffffff'; }
+export { hexToRgb };

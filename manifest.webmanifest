@@ -1,0 +1,24 @@
+{
+  "name": "Мастерская фэнтези-карт · Fantasy Map Studio",
+  "short_name": "Карты",
+  "description": "Редактор фэнтези-карт: холст, штампы, слои, кисти, экспорт PNG/JPG. Работает офлайн.",
+  "id": "./",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone"],
+  "orientation": "any",
+  "background_color": "#1f1d1b",
+  "theme_color": "#2a2622",
+  "lang": "ru",
+  "categories": ["graphics", "productivity"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ],
+  "file_handlers": [
+    { "action": "./index.html", "accept": { "application/json": [".json"] } }
+  ]
+}

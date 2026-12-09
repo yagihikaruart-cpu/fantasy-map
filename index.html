@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мастерская фэнтези-карт · Fantasy Map Studio</title>
+<meta name="description" content="Редактор фэнтези-карт: штампы, слои, кисти, экспорт PNG/JPG. Работает офлайн.">
+<meta name="theme-color" content="#2a2622">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-touch.png">
+<link rel="stylesheet" href="css/fonts.css">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="brand"><img src="icons/icon.svg" alt=""><span data-i18n="appName">Мастерская фэнтези-карт</span></div>
+  <div class="group">
+    <button id="btnNew" data-i18n="new"></button>
+    <button id="btnOpen" data-i18n="open"></button>
+    <button id="btnSave" data-i18n="save"></button>
+    <button id="btnSaveAs" data-i18n="saveAs"></button>
+    <button id="btnExport" class="accent" data-i18n="export"></button>
+  </div>
+  <div class="group">
+    <button id="btnUndo" data-i18n-title="undo" title="">↶</button>
+    <button id="btnRedo" data-i18n-title="redo" title="">↷</button>
+  </div>
+  <div class="group">
+    <label><span data-i18n="theme"></span>
+      <select id="selStyle"><option value="ink" data-i18n="ink"></option><option value="pastel" data-i18n="pastel"></option></select>
+    </label>
+    <button id="btnPaper" data-i18n="paper"></button>
+    <button id="btnCanvas" data-i18n="canvas"></button>
+  </div>
+  <div class="spacer"></div>
+  <div class="group">
+    <button id="btnLang" title="Русский / English">RU / EN</button>
+    <button id="btnHelp" data-i18n="help"></button>
+    <button id="btnInstall" class="install" data-i18n="install"></button>
+  </div>
+</header>
+<div id="main">
+  <nav id="toolbar"></nav>
+  <section id="center">
+    <div id="optbar"></div>
+    <div id="stage"><canvas id="view"></canvas></div>
+    <footer id="status"><span id="stZoom"></span><span id="stSize"></span><span id="stMsg"></span></footer>
+  </section>
+  <aside id="side">
+    <div class="panel" id="pStamps">
+      <h3 data-i18n="stamps"></h3>
+      <div id="stampCats"></div>
+      <div id="stampGrid"></div>
+      <div id="stampOpts"></div>
+    </div>
+    <div class="panel" id="pProps">
+      <h3 data-i18n="props"></h3>
+      <div id="propsBody"></div>
+    </div>
+    <div class="panel" id="pLayers">
+      <h3 data-i18n="layers"></h3>
+      <div class="row tight">
+        <button id="lyAdd" data-i18n-title="addLayer">＋</button>
+        <button id="lyDup" data-i18n-title="dupLayer">📑</button>
+        <button id="lyUp" data-i18n-title="up">▲</button>
+        <button id="lyDown" data-i18n-title="down">▼</button>
+        <button id="lyDel" data-i18n-title="delLayer">🗑</button>
+      </div>
+      <div class="row"><span data-i18n="layerOpacity"></span><input type="range" id="lyOpacity" min="0" max="1" step="0.01"></div>
+      <ul id="layerList"></ul>
+    </div>
+  </aside>
+</div>
+
+<input type="file" id="fileOpen" accept=".json,.fmap,application/json" hidden>
+<input type="file" id="fileStamp" accept="image/png,image/svg+xml,image/webp,image/jpeg" multiple hidden>
+<input type="file" id="fileFont" accept=".ttf,.otf,.woff,.woff2" hidden>
+
+<dialog id="dlgExport">
+  <h2 data-i18n="export"></h2>
+  <div class="row"><span data-i18n="format"></span><select id="exFormat"><option value="png">PNG</option><option value="jpg">JPG</option></select></div>
+  <div class="row"><span data-i18n="scale"></span><select id="exScale"><option value="0.25">25%</option><option value="0.5">50%</option><option value="1" selected>100%</option><option value="1.5">150%</option><option value="2">200%</option></select></div>
+  <div class="row" id="exQRow"><span data-i18n="quality"></span><input type="range" id="exQuality" min="0.5" max="1" step="0.01" value="0.92"><b id="exQVal">92</b></div>
+  <label class="row" id="exTRow"><input type="checkbox" id="exTransparent"> <span data-i18n="transparent"></span></label>
+  <div class="row"><span data-i18n="outSize"></span><b id="exSize"></b></div>
+  <div class="row end"><button id="exCancel" data-i18n="cancel"></button><button id="exGo" class="accent" data-i18n="doExport"></button></div>
+</dialog>
+
+<dialog id="dlgCanvas">
+  <h2 id="cvTitle"></h2>
+  <div class="row"><span data-i18n="docTitle"></span><input id="cvName" type="text"></div>
+  <div class="row"><span data-i18n="preset"></span><select id="cvPreset"></select></div>
+  <div class="row"><span data-i18n="width"></span><input id="cvW" type="number" min="200" max="12000"><span data-i18n="height"></span><input id="cvH" type="number" min="200" max="12000"></div>
+  <div class="row" id="cvStyleRow"><span data-i18n="theme"></span><select id="cvStyle"><option value="ink" data-i18n="ink"></option><option value="pastel" data-i18n="pastel"></option></select></div>
+  <p class="note" id="cvNote" data-i18n="anchorNote"></p>
+  <div class="row end"><button id="cvCancel" data-i18n="cancel"></button><button id="cvOk" class="accent" data-i18n="ok"></button></div>
+</dialog>
+
+<dialog id="dlgPaper">
+  <h2 data-i18n="paper"></h2>
+  <div id="paperGrid"></div>
+  <div class="row"><span data-i18n="paperColor"></span><input type="color" id="ppColor"><button id="ppColorReset">↺</button><button id="ppReseed" data-i18n="reseed"></button></div>
+  <div class="row end"><button id="ppOk" class="accent" data-i18n="ok"></button></div>
+</dialog>
+
+<dialog id="dlgInfo">
+  <h2 id="infoTitle"></h2>
+  <p id="infoText"></p>
+  <div class="row end"><button id="infoOk" class="accent" data-i18n="ok"></button></div>
+</dialog>
+
+<div id="toast"></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

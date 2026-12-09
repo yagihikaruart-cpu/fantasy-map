@@ -1,0 +1,15 @@
+/* Bundled open-licence fonts (SIL OFL 1.1, see fonts/licenses) */
+@font-face{font-family:'EB Garamond';src:url('../fonts/EBGaramond.woff2') format('woff2');font-weight:100 900;font-style:normal;font-display:swap}
+@font-face{font-family:'EB Garamond';src:url('../fonts/EBGaramond-Italic.woff2') format('woff2');font-weight:100 900;font-style:italic;font-display:swap}
+@font-face{font-family:'Cormorant Garamond';src:url('../fonts/CormorantGaramond.woff2') format('woff2');font-weight:300 700;font-style:normal;font-display:swap}
+@font-face{font-family:'Philosopher';src:url('../fonts/Philosopher.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'Philosopher';src:url('../fonts/Philosopher-Bold.woff2') format('woff2');font-weight:700;font-style:normal;font-display:swap}
+@font-face{font-family:'Marck Script';src:url('../fonts/MarckScript.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'Kurale';src:url('../fonts/Kurale.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'Cinzel';src:url('../fonts/Cinzel.woff2') format('woff2');font-weight:400 900;font-style:normal;font-display:swap}
+@font-face{font-family:'Cinzel Decorative';src:url('../fonts/CinzelDecorative.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'Cinzel Decorative';src:url('../fonts/CinzelDecorative-Bold.woff2') format('woff2');font-weight:700;font-style:normal;font-display:swap}
+@font-face{font-family:'IM Fell English SC';src:url('../fonts/IMFellEnglishSC.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'Pirata One';src:url('../fonts/PirataOne.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'Forum';src:url('../fonts/Forum.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'Bad Script';src:url('../fonts/BadScript.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}

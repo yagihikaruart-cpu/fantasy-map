@@ -1,0 +1,727 @@
+import { uid, clamp, makeCanvas, r1, downloadBlob, readFileAs, mulberry32 } from './utils.js';
+import { STAMPS, STAMP_MAP, CATEGORIES, stampThumb, PALETTES } from './stamps.js';
+import { renderPaper, PAPERS, PAPER_KEYS, paperBaseColor } from './paper.js';
+import { renderLayerContents, renderDocument, drawStroke, drawStamp, itemBox, imageCache, LAND_DEFAULTS } from './render.js';
+import { t, setLang, getLang, applyI18n, stampName } from './i18n.js';
+import * as store from './store.js';
+
+const BUNDLED_FONTS = ['EB Garamond', 'Cormorant Garamond', 'Philosopher', 'Marck Script', 'Kurale', 'Cinzel', 'Cinzel Decorative', 'IM Fell English SC', 'Pirata One', 'Forum', 'Bad Script'];
+const PRESETS = [
+  ['a4l', 'A4 · 300 dpi ⟷', 3508, 2480], ['a4p', 'A4 · 300 dpi ↕', 2480, 3508], ['a3l', 'A3 · 300 dpi ⟷', 4961, 3508], ['a3p', 'A3 · 300 dpi ↕', 3508, 4961],
+  ['a4l150', 'A4 · 150 dpi ⟷', 1754, 1240], ['hd', 'Full HD 1920×1080', 1920, 1080], ['4k', '4K 3840×2160', 3840, 2160], ['sq', '3000×3000', 3000, 3000], ['custom', null, 0, 0]
+];
+const THEME_TOOL_COLORS = {
+  ink: { pen: '#2b1d12', water: '#9fb4ad', river: '#2b1d12', road: '#4a2f1b', text: '#2b1d12', halo: '#f1e2bf' },
+  pastel: { pen: '#5c4b3d', water: '#a9d6d3', river: '#6fa6ad', road: '#9a7a62', text: '#5c4b3d', halo: '#f7f0df' }
+};
+
+// ---------------- state ----------------
+let doc = null;
+const view = { zoom: 0.25, ox: 0, oy: 0 };
+let tool = 'land';
+const defaultsOpts = () => ({
+  pen: { size: 5, opacity: 1, color: THEME_TOOL_COLORS.ink.pen, pressure: true },
+  land: { size: 90, mode: 'add', shape: 'brush', rough: 0.35 },
+  water: { size: 160, opacity: 0.35, color: THEME_TOOL_COLORS.ink.water, soft: 0.18 },
+  eraser: { size: 50, opacity: 1 },
+  river: { size: 10, opacity: 1, color: THEME_TOOL_COLORS.ink.river, reverse: false },
+  road: { size: 4, opacity: 1, color: THEME_TOOL_COLORS.ink.road, roadStyle: 'dashed' },
+  stamp: { key: 'mtn-peak', size: 1, scatter: false, density: 0.5, jitter: 0.3, mix: true, cat: 'mountains' },
+  text: { font: 'EB Garamond', size: 70, color: THEME_TOOL_COLORS.ink.text, halo: true, haloColor: THEME_TOOL_COLORS.ink.halo, bold: false, italic: false, curve: 0, spacing: 0.04 },
+});
+let opts = defaultsOpts();
+try { const o = JSON.parse(localStorage.getItem('fmap-opts') || 'null'); if (o) for (const k in opts) Object.assign(opts[k], o[k] || {}); } catch { }
+const saveOpts = () => localStorage.setItem('fmap-opts', JSON.stringify(opts));
+let sel = null; // {layerId, itemId}
+let history = [], hIdx = -1;
+let fileHandle = null;
+const caches = new Map(); // layerId -> {canvas, dirty, land:{}}
+let paperCache = null;
+
+const $ = (s) => document.querySelector(s);
+const view$ = $('#view'); const vctx = view$.getContext('2d');
+
+// ---------------- document ----------------
+function makeLayer(name, role) { return { id: uid(), name, role, visible: true, locked: false, opacity: 1, items: [] }; }
+function newDoc(w = 3508, h = 2480, style = 'ink', title) {
+  const names = t('layerNames');
+  const roles = ['sea', 'land', 'paths', 'objects', 'labels', 'frame', 'above'];
+  const layers = roles.map((r, i) => makeLayer(names[i], r));
+  return { app: 'fantasy-map-studio', version: 1, title: title || t('untitled'), width: w, height: h, style, paper: { type: style === 'pastel' ? 'cream' : 'parchment', seed: Math.floor(Math.random() * 1e6), color: null }, layers, activeLayer: layers[1].id, assets: { stamps: {}, fonts: {} }, created: new Date().toISOString() };
+}
+const layerById = (id) => doc.layers.find(l => l.id === id);
+const activeLayer = () => layerById(doc.activeLayer) || doc.layers[doc.layers.length - 1];
+const workScale = () => Math.min(1, 2600 / Math.max(doc.width, doc.height));
+function markDirty(layer) { const c = caches.get(layer.id); if (c) c.dirty = true; requestDraw(); }
+function markAllDirty() { for (const c of caches.values()) c.dirty = true; requestDraw(); }
+function ensureCache(layer) {
+  const ws = workScale(); const W = Math.ceil(doc.width * ws), H = Math.ceil(doc.height * ws);
+  let c = caches.get(layer.id);
+  if (!c) { c = { canvas: null, dirty: true, land: {} }; caches.set(layer.id, c); }
+  if (c.dirty || !c.canvas || c.canvas.width !== W || c.canvas.height !== H) { c.canvas = renderLayerContents(layer, doc, W, H, ws, c.land); c.dirty = false; }
+  return c;
+}
+function ensurePaper() {
+  const ws = workScale(); const key = JSON.stringify(doc.paper) + doc.width + 'x' + doc.height;
+  if (!paperCache || paperCache.key !== key) { const W = Math.ceil(doc.width * ws), H = Math.ceil(doc.height * ws); const c = makeCanvas(W, H); renderPaper(c.getContext('2d'), W, H, doc.paper, doc.width); paperCache = { key, canvas: c }; }
+  return paperCache.canvas;
+}
+const serialize = () => JSON.stringify(doc, (k, v) => (k.startsWith('_') ? undefined : v));
+
+// ---------------- history / autosave ----------------
+function snap() { return JSON.stringify({ layers: doc.layers, width: doc.width, height: doc.height, style: doc.style, paper: doc.paper, activeLayer: doc.activeLayer, title: doc.title }, (k, v) => (k.startsWith('_') ? undefined : v)); }
+function pushHistory() {
+  history = history.slice(0, hIdx + 1); history.push(snap()); if (history.length > 80) history.shift(); hIdx = history.length - 1;
+  updateUndoButtons(); scheduleAutosave();
+}
+function restoreSnap(s) {
+  const o = JSON.parse(s); Object.assign(doc, o);
+  if (sel && !findItem(sel.itemId)) sel = null;
+  caches.clear(); paperCache = null; refreshAll(); scheduleAutosave();
+}
+function undo() { if (hIdx > 0) { hIdx--; restoreSnap(history[hIdx]); updateUndoButtons(); } }
+function redo() { if (hIdx < history.length - 1) { hIdx++; restoreSnap(history[hIdx]); updateUndoButtons(); } }
+function updateUndoButtons() { $('#btnUndo').disabled = hIdx <= 0; $('#btnRedo').disabled = hIdx >= history.length - 1; }
+let autosaveT = null;
+function scheduleAutosave() { clearTimeout(autosaveT); autosaveT = setTimeout(async () => { try { await store.saveAutosave(serialize()); status(t('autosaved')); } catch (e) { console.warn(e); } }, 1200); }
+
+// ---------------- view ----------------
+let drawQueued = false;
+function requestDraw() { if (!drawQueued) { drawQueued = true; requestAnimationFrame(draw); } }
+function resizeView() { const r = view$.getBoundingClientRect(); const d = devicePixelRatio || 1; view$.width = Math.round(r.width * d); view$.height = Math.round(r.height * d); requestDraw(); }
+function fitView() { const r = view$.getBoundingClientRect(); const z = Math.min((r.width - 40) / doc.width, (r.height - 40) / doc.height); view.zoom = z; view.ox = (r.width - doc.width * z) / 2; view.oy = (r.height - doc.height * z) / 2; requestDraw(); }
+const toDoc = (sx, sy) => [(sx - view.ox) / view.zoom, (sy - view.oy) / view.zoom];
+const toScreen = (x, y) => [x * view.zoom + view.ox, y * view.zoom + view.oy];
+let hover = null; // doc coords of pointer
+let live = null;   // active interaction
+function draw() {
+  drawQueued = false; if (!doc) return;
+  const d = devicePixelRatio || 1; const g = vctx;
+  g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, view$.width, view$.height);
+  g.setTransform(d * view.zoom, 0, 0, d * view.zoom, d * view.ox, d * view.oy);
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = view.zoom < 0.5 ? 'medium' : 'high';
+  g.save(); g.shadowColor = '#000a'; g.shadowBlur = 24 * d; g.fillStyle = '#888'; g.fillRect(0, 0, doc.width, doc.height); g.restore();
+  // checker for transparent paper
+  if (PAPERS[doc.paper.type]?.none) { g.fillStyle = '#fff'; g.fillRect(0, 0, doc.width, doc.height); }
+  g.drawImage(ensurePaper(), 0, 0, doc.width, doc.height);
+  for (const layer of doc.layers) {
+    if (!layer.visible) continue;
+    const c = (live && live.layerId === layer.id && live.liveCache) ? caches.get(layer.id) : ensureCache(layer);
+    g.globalAlpha = layer.opacity ?? 1; g.drawImage(c.canvas, 0, 0, doc.width, doc.height); g.globalAlpha = 1;
+  }
+  drawOverlay(g, d);
+  $('#stZoom').textContent = `${t('zoom')}: ${Math.round(view.zoom * 100)}%`;
+}
+function drawOverlay(g, d) {
+  const px = 1 / view.zoom;
+  // selection
+  const it = sel && findItem(sel.itemId);
+  if (it) {
+    const b = itemBox(it);
+    if (b) {
+      g.save(); g.translate(b.cx, b.cy); g.rotate(b.rot * Math.PI / 180);
+      g.strokeStyle = '#7fd3d8'; g.lineWidth = 1.5 * px; g.setLineDash([6 * px, 4 * px]); g.strokeRect(-b.w / 2, -b.h / 2, b.w, b.h); g.setLineDash([]);
+      const hs = 9 * px; g.fillStyle = '#fff'; g.strokeStyle = '#2a7d83';
+      for (const [hx, hy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { g.fillRect(hx * b.w / 2 - hs / 2, hy * b.h / 2 - hs / 2, hs, hs); g.strokeRect(hx * b.w / 2 - hs / 2, hy * b.h / 2 - hs / 2, hs, hs); }
+      g.beginPath(); g.moveTo(0, -b.h / 2); g.lineTo(0, -b.h / 2 - 26 * px); g.stroke();
+      g.beginPath(); g.arc(0, -b.h / 2 - 30 * px, 6 * px, 0, 7); g.fill(); g.stroke();
+      g.restore();
+    }
+  }
+  if (live && live.kind === 'lasso') { g.strokeStyle = '#e2c487'; g.lineWidth = 2 * px; g.beginPath(); live.item.pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.closePath(); g.stroke(); g.fillStyle = '#e2c48733'; g.fill(); }
+  if (!hover) return;
+  const brushTools = { pen: 1, land: 1, water: 1, eraser: 1, river: 1, road: 1 };
+  if (brushTools[tool] && !(tool === 'land' && opts.land.shape === 'lasso')) {
+    const r = opts[tool].size / 2; g.strokeStyle = '#fff'; g.lineWidth = 1 * px; g.beginPath(); g.arc(hover[0], hover[1], Math.max(r, 2 * px), 0, 7); g.stroke();
+    g.strokeStyle = '#000'; g.beginPath(); g.arc(hover[0], hover[1], Math.max(r, 2 * px) + px, 0, 7); g.stroke();
+  }
+  if (tool === 'stamp' && !live) {
+    const def = STAMP_MAP[opts.stamp.key];
+    if (def && !def.frame || opts.stamp.key?.startsWith('custom:')) { const ghost = makeStampItem(hover[0], hover[1], opts.stamp.key, 7); if (ghost) { g.save(); g.globalAlpha = 0.55; drawStamp(g, ghost, doc.style); g.restore(); } }
+  }
+}
+
+// ---------------- items ----------------
+function findItem(id) { for (const l of doc.layers) { const it = l.items.find(i => i.id === id); if (it) return it; } return null; }
+function findItemLayer(id) { return doc.layers.find(l => l.items.some(i => i.id === id)); }
+const unit = () => Math.min(doc.width, doc.height) / 1100;
+function makeStampItem(x, y, key, seed, scaleMul = 1) {
+  if (key.startsWith('custom:')) {
+    const id = key.slice(7); const a = doc.assets.stamps[id]; if (!a) return null;
+    const base = 140 * unit() * opts.stamp.size * scaleMul; const k = base / Math.max(a.w, a.h);
+    return { id: uid(), type: 'stamp', custom: id, x: r1(x), y: r1(y), w: r1(a.w * k), h: r1(a.h * k), rot: 0, seed };
+  }
+  const def = STAMP_MAP[key]; if (!def) return null;
+  if (def.frame) return { id: uid(), type: 'stamp', key, x: doc.width / 2, y: doc.height / 2, w: doc.width, h: doc.height, rot: 0, seed };
+  const u = unit() * opts.stamp.size * scaleMul;
+  return { id: uid(), type: 'stamp', key, x: r1(x), y: r1(y), w: r1(def.w * u), h: r1(def.h * u), rot: 0, seed };
+}
+function hitTest(x, y) {
+  for (let li = doc.layers.length - 1; li >= 0; li--) {
+    const l = doc.layers[li]; if (!l.visible || l.locked) continue;
+    for (let i = l.items.length - 1; i >= 0; i--) {
+      const it = l.items[i]; const b = itemBox(it); if (!b) continue;
+      if (it.type === 'stamp' && STAMP_MAP[it.key]?.frame) { // frames: only the border band is clickable
+        const m = Math.min(doc.width, doc.height) * 0.06; if (x > m && y > m && x < doc.width - m && y < doc.height - m) continue;
+      }
+      const a = -b.rot * Math.PI / 180; const dx = x - b.cx, dy = y - b.cy;
+      const lx = dx * Math.cos(a) - dy * Math.sin(a), ly = dx * Math.sin(a) + dy * Math.cos(a);
+      if (Math.abs(lx) <= b.w / 2 && Math.abs(ly) <= b.h / 2) return { layer: l, item: it };
+    }
+  }
+  return null;
+}
+function handleHit(sx, sy) {
+  const it = sel && findItem(sel.itemId); if (!it) return null; const b = itemBox(it); if (!b) return null;
+  const a = b.rot * Math.PI / 180; const pt = (lx, ly) => toScreen(b.cx + lx * Math.cos(a) - ly * Math.sin(a), b.cy + lx * Math.sin(a) + ly * Math.cos(a));
+  const px = 1 / view.zoom;
+  const rk = pt(0, -b.h / 2 - 30 * px); if (Math.hypot(sx - rk[0], sy - rk[1]) < 10) return 'rotate';
+  for (const [hx, hy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { const p = pt(hx * b.w / 2, hy * b.h / 2); if (Math.hypot(sx - p[0], sy - p[1]) < 10) return 'scale'; }
+  return null;
+}
+function select(layer, item) { sel = item ? { layerId: layer.id, itemId: item.id } : null; if (layer) doc.activeLayer = layer.id; renderLayers(); renderProps(); requestDraw(); }
+function deleteSelected() { const it = sel && findItem(sel.itemId); if (!it) return; const l = findItemLayer(it.id); if (l.locked) return; l.items = l.items.filter(i => i !== it); sel = null; markDirty(l); renderProps(); pushHistory(); }
+function duplicateSelected() { const it = sel && findItem(sel.itemId); if (!it) return; const l = findItemLayer(it.id); const c = JSON.parse(JSON.stringify(it)); c.id = uid(); c.x += 20 * unit(); c.y += 20 * unit(); l.items.push(c); select(l, c); markDirty(l); pushHistory(); }
+
+// ---------------- pointer input ----------------
+let spaceDown = false;
+const pointers = new Map();
+view$.addEventListener('pointerdown', onDown);
+view$.addEventListener('pointermove', onMove);
+view$.addEventListener('pointerup', onUp);
+view$.addEventListener('pointercancel', onUp);
+view$.addEventListener('pointerleave', () => { hover = null; requestDraw(); });
+view$.addEventListener('wheel', (e) => {
+  e.preventDefault(); const r = view$.getBoundingClientRect(); const sx = e.clientX - r.left, sy = e.clientY - r.top;
+  if (e.ctrlKey || !e.shiftKey) { const f = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)); zoomAt(sx, sy, f); }
+  else { view.ox -= e.deltaX || e.deltaY; requestDraw(); }
+}, { passive: false });
+view$.addEventListener('contextmenu', e => e.preventDefault());
+function zoomAt(sx, sy, f) { const [x, y] = toDoc(sx, sy); view.zoom = clamp(view.zoom * f, 0.02, 8); view.ox = sx - x * view.zoom; view.oy = sy - y * view.zoom; requestDraw(); }
+function evPos(e) { const r = view$.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+
+function onDown(e) {
+  view$.setPointerCapture(e.pointerId); pointers.set(e.pointerId, evPos(e));
+  const [sx, sy] = evPos(e); const [x, y] = toDoc(sx, sy);
+  if (pointers.size === 2) { const ps = [...pointers.values()]; live = { kind: 'pinch', d0: Math.hypot(ps[0][0] - ps[1][0], ps[0][1] - ps[1][1]), z0: view.zoom, c0: [(ps[0][0] + ps[1][0]) / 2, (ps[0][1] + ps[1][1]) / 2], o0: [view.ox, view.oy] }; return; }
+  if (e.button === 1 || e.button === 2 || spaceDown || tool === 'hand') { live = { kind: 'pan', sx, sy, ox: view.ox, oy: view.oy }; return; }
+  if (e.button !== 0) return;
+  if (tool === 'select') {
+    const h = handleHit(sx, sy); const it = sel && findItem(sel.itemId);
+    if (h && it) { const b = itemBox(it); live = { kind: h, item: it, layerId: findItemLayer(it.id).id, cx: b.cx, cy: b.cy, sx: x, sy: y, w: it.w, h: it.h, size: it.size, rot: it.rot || 0 }; return; }
+    const hit = hitTest(x, y);
+    if (hit) { select(hit.layer, hit.item); live = { kind: 'move', item: hit.item, layerId: hit.layer.id, sx: x, sy: y, ix: hit.item.x, iy: hit.item.y, moved: false }; }
+    else select(null, null);
+    return;
+  }
+  const layer = activeLayer();
+  if (!layer.visible || layer.locked) { toast(layer.locked ? '🔒 ' + layer.name : '👁 ' + layer.name); return; }
+  if (tool === 'text') {
+    const hit = hitTest(x, y);
+    if (hit && hit.item.type === 'text') { select(hit.layer, hit.item); live = { kind: 'move', item: hit.item, layerId: hit.layer.id, sx: x, sy: y, ix: hit.item.x, iy: hit.item.y }; return; }
+    const o = opts.text; const size = o.size * unit() / 1.0;
+    const it = { id: uid(), type: 'text', text: t('defText'), x: r1(x), y: r1(y), font: o.font, size: r1(size), color: o.color, halo: o.halo, haloColor: o.haloColor, bold: o.bold, italic: o.italic, curve: o.curve, spacing: o.spacing, rot: 0 };
+    layer.items.push(it); select(layer, it); markDirty(layer); pushHistory();
+    setTimeout(() => { const ta = $('#propText'); if (ta) { ta.focus(); ta.select(); } }, 30);
+    return;
+  }
+  if (tool === 'stamp') {
+    const key = opts.stamp.key; const def = STAMP_MAP[key];
+    if (def && def.frame) { placeFrame(key); return; }
+    if (opts.stamp.scatter) { startLiveCache(layer); live.kind = 'scatter'; live.acc = 1e9; live.last = [x, y]; live.batch = []; live.rng = mulberry32(Date.now() & 0xffffff); scatterAt(x, y); return; }
+    const it = makeStampItem(x, y, key, Math.floor(Math.random() * 1e6)); if (!it) return;
+    layer.items.push(it); select(layer, it); markDirty(layer); pushHistory(); return;
+  }
+  // brush-like tools
+  const p = e.pointerType === 'pen' && opts.pen.pressure ? r1(e.pressure || 0.5) : 1;
+  let item;
+  if (tool === 'land') {
+    const mode = e.altKey ? (opts.land.mode === 'add' ? 'erase' : 'add') : opts.land.mode;
+    item = { id: uid(), type: 'land', mode, shape: opts.land.shape, size: opts.land.size, rough: opts.land.rough, seed: Math.floor(Math.random() * 1e6), pts: [[r1(x), r1(y)]] };
+    if (opts.land.shape === 'lasso') { live = { kind: 'lasso', item, layerId: layer.id }; requestDraw(); return; }
+  } else {
+    const o = opts[tool];
+    item = { id: uid(), type: 'stroke', tool, size: o.size, opacity: o.opacity, color: o.color, pts: [[r1(x), r1(y), p]] };
+    if (tool === 'road') item.roadStyle = o.roadStyle; if (tool === 'river') item.reverse = o.reverse; if (tool === 'water') item.soft = o.soft;
+  }
+  startLiveCache(layer); live.kind = 'stroke'; live.item = item; liveStrokeRender();
+}
+function startLiveCache(layer) {
+  const c = ensureCache(layer); live = { layerId: layer.id, liveCache: true, base: makeCanvas(c.canvas.width, c.canvas.height) };
+  live.base.getContext('2d').drawImage(c.canvas, 0, 0);
+}
+let liveTmp = null;
+function liveStrokeRender() {
+  const c = caches.get(live.layerId); const g = c.canvas.getContext('2d'); const ws = workScale();
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1; g.clearRect(0, 0, c.canvas.width, c.canvas.height); g.drawImage(live.base, 0, 0);
+  const it = live.item;
+  if (it.type === 'land') {
+    const L = layerById(live.layerId).land || LAND_DEFAULTS[doc.style];
+    g.save(); g.setTransform(ws, 0, 0, ws, 0, 0); g.lineCap = g.lineJoin = 'round'; g.lineWidth = it.size;
+    if (it.mode === 'erase') { g.globalCompositeOperation = 'destination-out'; g.strokeStyle = '#000'; } else { g.strokeStyle = L.color; g.globalAlpha = Math.max(0.6, L.alpha); }
+    g.beginPath(); it.pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); if (it.pts.length === 1) g.lineTo(it.pts[0][0] + 0.1, it.pts[0][1]); g.stroke(); g.restore();
+  } else {
+    if (!liveTmp || liveTmp.width !== c.canvas.width || liveTmp.height !== c.canvas.height) liveTmp = makeCanvas(c.canvas.width, c.canvas.height);
+    drawStroke(g, it, ws, () => liveTmp);
+  }
+  requestDraw();
+}
+function scatterAt(x, y) {
+  const o = opts.stamp; const layer = layerById(live.layerId);
+  const baseKey = o.key; const def = STAMP_MAP[baseKey];
+  const w = def ? def.w * unit() * o.size : 120 * unit() * o.size;
+  const spacing = w * (1.25 - o.density * 0.95);
+  const d = Math.hypot(x - live.last[0], y - live.last[1]); live.acc += d; live.last = [x, y];
+  if (live.acc < spacing) return; live.acc = 0;
+  const rng = live.rng; let key = baseKey;
+  if (o.mix && def) { const pool = STAMPS.filter(s => s.cat === def.cat && !s.frame); key = pool[Math.floor(rng() * pool.length)].key; }
+  const jx = (rng() - 0.5) * w * o.jitter * 1.4, jy = (rng() - 0.5) * w * o.jitter;
+  const it = makeStampItem(x + jx, y + jy, key, Math.floor(rng() * 1e6), 1 + (rng() - 0.5) * o.jitter);
+  if (!it) return; if (rng() < 0.3 && def && ['forests', 'hills', 'mountains'].includes(def.cat)) it.flipX = true;
+  live.batch.push(it);
+  const c = caches.get(live.layerId); const g = c.canvas.getContext('2d'); const ws = workScale();
+  g.save(); g.setTransform(ws, 0, 0, ws, 0, 0); drawStamp(g, it, doc.style); g.restore(); requestDraw();
+}
+function onMove(e) {
+  const [sx, sy] = evPos(e); if (pointers.has(e.pointerId)) pointers.set(e.pointerId, [sx, sy]);
+  const [x, y] = toDoc(sx, sy); hover = [x, y];
+  if (!live) { requestDraw(); return; }
+  if (live.kind === 'pinch' && pointers.size === 2) { const ps = [...pointers.values()]; const dd = Math.hypot(ps[0][0] - ps[1][0], ps[0][1] - ps[1][1]); const c = [(ps[0][0] + ps[1][0]) / 2, (ps[0][1] + ps[1][1]) / 2]; const z = clamp(live.z0 * dd / live.d0, 0.02, 8); const dx = (live.c0[0] - live.o0[0]) / live.z0, dy = (live.c0[1] - live.o0[1]) / live.z0; view.zoom = z; view.ox = c[0] - dx * z; view.oy = c[1] - dy * z; requestDraw(); return; }
+  if (live.kind === 'pan') { view.ox = live.ox + sx - live.sx; view.oy = live.oy + sy - live.sy; requestDraw(); return; }
+  if (live.kind === 'move') { live.item.x = r1(live.ix + x - live.sx); live.item.y = r1(live.iy + y - live.sy); live.moved = true; markDirty(layerById(live.layerId)); return; }
+  if (live.kind === 'scale') {
+    const f = Math.max(0.02, Math.hypot(x - live.cx, y - live.cy) / Math.max(1e-6, Math.hypot(live.sx - live.cx, live.sy - live.cy)));
+    if (live.item.type === 'text') live.item.size = r1(Math.max(2, live.size * f)); else { live.item.w = r1(live.w * f); live.item.h = r1(live.h * f); }
+    live.moved = true; markDirty(layerById(live.layerId)); renderPropsValues(); return;
+  }
+  if (live.kind === 'rotate') {
+    let a = live.rot + (Math.atan2(y - live.cy, x - live.cx) - Math.atan2(live.sy - live.cy, live.sx - live.cx)) * 180 / Math.PI;
+    if (e.shiftKey) a = Math.round(a / 15) * 15; a = ((a % 360) + 540) % 360 - 180;
+    live.item.rot = r1(a); live.moved = true; markDirty(layerById(live.layerId)); renderPropsValues(); return;
+  }
+  if (live.kind === 'scatter') { scatterAt(x, y); return; }
+  if (live.kind === 'stroke' || live.kind === 'lasso') {
+    const pts = live.item.pts; const last = pts[pts.length - 1];
+    if (Math.hypot(x - last[0], y - last[1]) * view.zoom < 2) return;
+    const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+    for (const ev of evs.length ? evs : [e]) { const [cx, cy] = toDoc(...evPos(ev)); const p = ev.pointerType === 'pen' && opts.pen.pressure ? r1(ev.pressure || 0.5) : 1; pts.push(live.item.type === 'land' ? [r1(cx), r1(cy)] : [r1(cx), r1(cy), p]); }
+    if (live.kind === 'stroke') liveStrokeRender(); else requestDraw();
+  }
+}
+function onUp(e) {
+  pointers.delete(e.pointerId);
+  if (!live) return; const L = live; live = null;
+  if (L.kind === 'pinch' || L.kind === 'pan') { requestDraw(); return; }
+  const layer = layerById(L.layerId);
+  if (L.kind === 'stroke') { const it = L.item; if (it.pts.every(p => p.length === 3 && p[2] === 1)) it.pts = it.pts.map(p => [p[0], p[1]]); layer.items.push(it); markDirty(layer); pushHistory(); return; }
+  if (L.kind === 'lasso') { if (L.item.pts.length > 2) { layer.items.push(L.item); markDirty(layer); pushHistory(); } requestDraw(); return; }
+  if (L.kind === 'scatter') { L.batch.sort((a, b) => a.y - b.y); layer.items.push(...L.batch); markDirty(layer); if (L.batch.length) pushHistory(); return; }
+  if (L.moved) { markDirty(layer); pushHistory(); renderProps(); }
+}
+function placeFrame(key) {
+  let layer = activeLayer();
+  const fl = doc.layers.find(l => l.role === 'frame' && !l.locked);
+  if (fl && layer.role !== 'frame') { layer = fl; doc.activeLayer = fl.id; }
+  const it = makeStampItem(0, 0, key, 11); layer.items.push(it); select(layer, it); markDirty(layer); pushHistory();
+  if (doc.layers.some(l => l.role === 'above')) toast(t('frameHint'), 6000);
+}
+
+// ---------------- toolbar & options ----------------
+const ICONS = {
+  select: '<path d="M5 3l13 8-6 1.2 3.5 6.8-2.2 1.1-3.5-6.8L5 17z"/>',
+  hand: '<path d="M8 13V6a1.5 1.5 0 0 1 3 0v5M11 11V4.5a1.5 1.5 0 0 1 3 0V11M14 11V6a1.5 1.5 0 0 1 3 0v8c0 4-3 7-7 7-2.6 0-4.4-1.6-5.6-3.6L2.6 14a1.5 1.5 0 0 1 2.6-1.5L8 15"/>',
+  pen: '<path d="M4 20l3.5-1L19 7.5 16.5 5 5 16.5zM14.5 7l2.5 2.5"/>',
+  land: '<path d="M5 14c-1-4 3-8 8-7.5s6.5 3.5 5.5 7-5 3-8 4-4.5 0-5.5-3.5z"/><path d="M2.5 15c.3 3 3 6 8 6M21.5 11c.5 3-1 6-4 7.5" stroke-dasharray="2 2"/>',
+  water: '<path d="M12 3c3 5 6 8 6 11a6 6 0 0 1-12 0c0-3 3-6 6-11z"/>',
+  eraser: '<path d="M4 15.5l8.5-8.5 6 6-6.5 6.5H8zM12 19.5h8"/>',
+  river: '<path d="M3 5c5 0 4 5 9 5s5 4 9 9" stroke-width="2.6"/>',
+  road: '<path d="M4 20L20 4" stroke-dasharray="3 3" stroke-width="2.4"/>',
+  stamp: '<path d="M2.5 19l6.5-11 4 6.5 2.5-3.5 6 8z"/>',
+  text: '<path d="M5 5h14M12 5v14M9 19h6"/>'
+};
+const TOOLS = ['select', 'hand', '|', 'pen', 'land', 'water', 'eraser', 'river', 'road', '|', 'stamp', 'text'];
+function buildToolbar() {
+  const tb = $('#toolbar'); tb.innerHTML = '';
+  for (const k of TOOLS) {
+    if (k === '|') { tb.appendChild(document.createElement('hr')); continue; }
+    const b = document.createElement('button'); b.dataset.tool = k; b.title = t('t_' + k);
+    b.innerHTML = `<svg viewBox="0 0 24 24">${ICONS[k]}</svg>`; b.onclick = () => setTool(k); tb.appendChild(b);
+  }
+  markTool();
+}
+function markTool() { document.querySelectorAll('#toolbar button').forEach(b => b.classList.toggle('on', b.dataset.tool === tool)); view$.style.cursor = tool === 'hand' ? 'grab' : tool === 'select' ? 'default' : 'crosshair'; }
+function setTool(k) { tool = k; markTool(); buildOptbar(); requestDraw(); }
+
+function ctlRange(label, obj, key, min, max, step, onChange, fmt) {
+  const l = document.createElement('label'); l.innerHTML = `<span>${label}</span>`;
+  const i = document.createElement('input'); i.type = 'range'; i.min = min; i.max = max; i.step = step; i.value = obj[key];
+  const v = document.createElement('span'); v.className = 'val'; const f = fmt || (x => (step < 1 ? Math.round(x * 100) + (max <= 1 ? '%' : '') : x));
+  v.textContent = f(+obj[key]);
+  i.oninput = () => { obj[key] = +i.value; v.textContent = f(+i.value); onChange && onChange(false); };
+  i.onchange = () => { onChange && onChange(true); };
+  l.append(i, v); return l;
+}
+function ctlColor(label, obj, key, onChange) { const l = document.createElement('label'); l.innerHTML = `<span>${label}</span>`; const i = document.createElement('input'); i.type = 'color'; i.value = obj[key] || '#000000'; i.oninput = () => { obj[key] = i.value; onChange && onChange(false); }; i.onchange = () => onChange && onChange(true); l.append(i); return l; }
+function ctlCheck(label, obj, key, onChange) { const l = document.createElement('label'); const i = document.createElement('input'); i.type = 'checkbox'; i.checked = !!obj[key]; i.onchange = () => { obj[key] = i.checked; onChange && onChange(true); }; l.append(i, document.createTextNode(label)); return l; }
+function ctlSelect(label, obj, key, options, onChange) { const l = document.createElement('label'); if (label) l.innerHTML = `<span>${label}</span>`; const s = document.createElement('select'); for (const [v, n] of options) { const o = document.createElement('option'); o.value = v; o.textContent = n; s.appendChild(o); } s.value = obj[key]; s.onchange = () => { obj[key] = s.value; onChange && onChange(true); }; l.append(s); return l; }
+function ctlSeg(obj, key, options, onChange) { const d = document.createElement('div'); d.className = 'row tight'; for (const [v, n] of options) { const b = document.createElement('button'); b.textContent = n; b.classList.toggle('on', obj[key] === v); b.onclick = () => { obj[key] = v; d.querySelectorAll('button').forEach(x => x.classList.remove('on')); b.classList.add('on'); onChange && onChange(true); }; d.appendChild(b); } return d; }
+function ctlButton(label, fn, cls) { const b = document.createElement('button'); b.textContent = label; b.onclick = fn; if (cls) b.className = cls; return b; }
+
+function buildOptbar() {
+  const ob = $('#optbar'); ob.innerHTML = '';
+  const ttl = document.createElement('span'); ttl.className = 'ttl'; ttl.textContent = t('t_' + tool).replace(/\s*\(.*\)$/, ''); ob.appendChild(ttl);
+  const o = opts[tool]; const sv = () => saveOpts();
+  const maxSize = Math.round(Math.max(doc.width, doc.height) / 8);
+  if (tool === 'pen') { ob.append(ctlRange(t('size'), o, 'size', 1, 60, 0.5, sv), ctlRange(t('opacity'), o, 'opacity', 0.05, 1, 0.01, sv), ctlColor(t('color'), o, 'color', sv), ctlCheck(t('pressure'), o, 'pressure', sv)); }
+  if (tool === 'water') { ob.append(ctlRange(t('size'), o, 'size', 10, maxSize, 1, sv), ctlRange(t('opacity'), o, 'opacity', 0.05, 1, 0.01, sv), ctlRange(t('soft'), o, 'soft', 0, 0.5, 0.01, sv), ctlColor(t('color'), o, 'color', sv), ctlButton(t('fillLayer'), () => { const l = activeLayer(); if (l.locked) return; l.items.unshift({ id: uid(), type: 'fill', color: o.color, opacity: Math.min(1, o.opacity * 1.6) }); markDirty(l); pushHistory(); })); }
+  if (tool === 'eraser') { ob.append(ctlRange(t('size'), o, 'size', 2, maxSize, 1, sv), ctlRange(t('opacity'), o, 'opacity', 0.05, 1, 0.01, sv)); }
+  if (tool === 'river') { ob.append(ctlRange(t('size'), o, 'size', 1, 60, 0.5, sv), ctlRange(t('opacity'), o, 'opacity', 0.05, 1, 0.01, sv), ctlColor(t('color'), o, 'color', sv), ctlCheck(t('reverse'), o, 'reverse', sv)); }
+  if (tool === 'road') { ob.append(ctlRange(t('size'), o, 'size', 1, 30, 0.5, sv), ctlColor(t('color'), o, 'color', sv), ctlSeg(o, 'roadStyle', [['dashed', t('dashed')], ['dotted', t('dotted')], ['double', t('double')], ['solid', t('solid')]], sv)); }
+  if (tool === 'land') {
+    ob.append(ctlSeg(o, 'mode', [['add', t('add')], ['erase', t('erase')]], sv), ctlSeg(o, 'shape', [['brush', t('brush')], ['lasso', t('lasso')]], () => { sv(); buildOptbar(); }));
+    if (o.shape === 'brush') ob.append(ctlRange(t('size'), o, 'size', 4, maxSize, 1, sv)); else ob.append(ctlRange(t('rough'), o, 'rough', 0, 1, 0.01, sv));
+    const layer = activeLayer();
+    const L = layer.land ? layer.land : { ...(LAND_DEFAULTS[doc.style]) };
+    const upd = (commit) => { layer.land = L; markDirty(layer); if (commit) pushHistory(); };
+    const sep = document.createElement('span'); sep.className = 'ttl'; sep.textContent = '· ' + layer.name; ob.append(sep);
+    ob.append(ctlColor(t('landColor'), L, 'color', upd), ctlRange(t('landAlpha'), L, 'alpha', 0, 1, 0.01, upd), ctlRange(t('coast'), L, 'coastWidth', 0, 12, 0.2, upd, x => x), ctlColor(t('coastColor'), L, 'coastColor', upd),
+      ctlRange(t('rings'), L, 'rings', 0, 10, 1, upd), ctlRange(t('ringGap'), L, 'ringGap', 3, 60, 0.5, upd, x => x), ctlRange(t('ringWidth'), L, 'ringWidth', 0.3, 6, 0.1, upd, x => x), ctlColor(t('ringColor'), L, 'ringColor', upd),
+      ctlCheck(t('glow'), L, 'glow', upd), ctlColor('', L, 'glowColor', upd), ctlCheck(t('shade'), L, 'shade', upd), ctlColor('', L, 'shadeColor', upd));
+  }
+  if (tool === 'stamp') { const n = document.createElement('span'); n.textContent = opts.stamp.key.startsWith('custom:') ? (doc.assets.stamps[opts.stamp.key.slice(7)]?.name || '') : stampName(opts.stamp.key); ob.append(n); buildStampOpts(ob); }
+  if (tool === 'text') {
+    ob.append(ctlRange(t('size'), o, 'size', 10, 400, 1, sv), ctlColor(t('color'), o, 'color', sv), ctlSelect(t('font'), o, 'font', fontOptions(), sv), ctlCheck(t('halo'), o, 'halo', sv), ctlRange(t('curve'), o, 'curve', -1, 1, 0.01, sv, x => Math.round(x * 100)));
+  }
+  if (tool === 'select' || tool === 'hand') { const n = document.createElement('span'); n.className = 'note'; n.textContent = t('helpText'); n.style.color = 'var(--muted)'; ob.append(n); }
+}
+function buildStampOpts(target) {
+  const o = opts.stamp; const sv = () => { saveOpts(); };
+  const box = target || $('#stampOpts');
+  if (!target) box.innerHTML = '';
+  box.append(ctlRange(t('stampSize'), o, 'size', 0.2, 5, 0.05, sv, x => Math.round(x * 100) + '%'), ctlCheck(t('scatter'), o, 'scatter', sv));
+  if (target) box.append(ctlRange(t('density'), o, 'density', 0, 1, 0.01, sv), ctlRange(t('jitter'), o, 'jitter', 0, 1, 0.01, sv), ctlCheck(t('mix'), o, 'mix', sv));
+}
+function fontOptions() {
+  const list = [...BUNDLED_FONTS, ...Object.keys(doc.assets.fonts || {}), 'Georgia', 'Times New Roman', 'serif', 'sans-serif'];
+  return [...new Set(list)].map(f => [f, f]);
+}
+
+// ---------------- stamp palette ----------------
+let curCat = opts.stamp.cat || 'mountains';
+function buildStampPanel() {
+  const cats = $('#stampCats'); cats.innerHTML = '';
+  for (const c of CATEGORIES) { const b = document.createElement('button'); b.textContent = t('cat_' + c); b.classList.toggle('on', c === curCat); b.onclick = () => { curCat = c; opts.stamp.cat = c; saveOpts(); buildStampPanel(); }; cats.appendChild(b); }
+  const grid = $('#stampGrid'); grid.innerHTML = '';
+  if (curCat === 'custom') {
+    const ids = Object.keys(doc.assets.stamps || {});
+    const up = document.createElement('button'); up.textContent = t('upload'); up.style.gridColumn = '1/-1'; up.onclick = () => $('#fileStamp').click(); grid.appendChild(up);
+    if (!ids.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = t('customEmpty'); grid.appendChild(e); }
+    for (const id of ids) {
+      const a = doc.assets.stamps[id]; const d = document.createElement('div'); d.className = 'st'; d.title = a.name; const key = 'custom:' + id;
+      d.classList.toggle('on', opts.stamp.key === key);
+      const img = document.createElement('img'); img.src = a.data; d.appendChild(img);
+      const x = document.createElement('button'); x.className = 'x'; x.textContent = '×'; x.onclick = (ev) => { ev.stopPropagation(); removeCustomStamp(id); }; d.appendChild(x);
+      d.onclick = () => { opts.stamp.key = key; saveOpts(); setTool('stamp'); buildStampPanel(); };
+      grid.appendChild(d);
+    }
+  } else {
+    for (const s of STAMPS.filter(s => s.cat === curCat)) {
+      const d = document.createElement('div'); d.className = 'st'; d.title = stampName(s.key); d.dataset.key = s.key;
+      d.classList.toggle('on', opts.stamp.key === s.key);
+      d.appendChild(stampThumb(s.key, doc.style, 56));
+      d.onclick = () => { opts.stamp.key = s.key; saveOpts(); setTool('stamp'); buildStampPanel(); };
+      grid.appendChild(d);
+    }
+  }
+  buildStampOpts();
+}
+async function addCustomStamps(files) {
+  for (const f of files) {
+    const data = await readFileAs(f, 'dataurl');
+    const img = new Image(); img.src = data; await img.decode().catch(() => { });
+    let w = img.naturalWidth || 300, h = img.naturalHeight || 300;
+    const id = uid(); doc.assets.stamps[id] = { name: f.name.replace(/\.[^.]+$/, ''), data, w, h }; imageCache.set(id, img);
+    opts.stamp.key = 'custom:' + id;
+  }
+  curCat = 'custom'; buildStampPanel(); setTool('stamp'); scheduleAutosave();
+}
+function removeCustomStamp(id) {
+  const used = doc.layers.some(l => l.items.some(i => i.custom === id));
+  if (used && !confirm('?')) return;
+  for (const l of doc.layers) { const n = l.items.length; l.items = l.items.filter(i => i.custom !== id); if (l.items.length !== n) markDirty(l); }
+  delete doc.assets.stamps[id]; imageCache.delete(id); buildStampPanel(); pushHistory();
+}
+async function loadAssets() {
+  const ps = [];
+  for (const [id, a] of Object.entries(doc.assets.stamps || {})) { const img = new Image(); img.src = a.data; imageCache.set(id, img); ps.push(img.decode().catch(() => { })); }
+  for (const [fam, data] of Object.entries(doc.assets.fonts || {})) ps.push(registerFont(fam, data));
+  await Promise.all(ps);
+}
+async function registerFont(fam, dataUrl) {
+  try { const buf = await (await fetch(dataUrl)).arrayBuffer(); const ff = new FontFace(fam, buf); await ff.load(); document.fonts.add(ff); } catch (e) { console.warn('font', fam, e); }
+}
+
+// ---------------- layers panel ----------------
+function renderLayers() {
+  const ul = $('#layerList'); ul.innerHTML = '';
+  for (const l of doc.layers) {
+    const li = document.createElement('li'); li.classList.toggle('on', l.id === doc.activeLayer);
+    const eye = document.createElement('button'); eye.textContent = '👁'; eye.title = t('visible'); eye.classList.toggle('off', !l.visible); eye.onclick = (e) => { e.stopPropagation(); l.visible = !l.visible; renderLayers(); requestDraw(); pushHistory(); };
+    const lock = document.createElement('button'); lock.textContent = l.locked ? '🔒' : '🔓'; lock.title = t('lock'); lock.classList.toggle('off', !l.locked); lock.onclick = (e) => { e.stopPropagation(); l.locked = !l.locked; renderLayers(); pushHistory(); };
+    const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = l.name + (l.items.length ? ` · ${l.items.length}` : ''); nm.title = t('rename');
+    nm.ondblclick = () => { const inp = document.createElement('input'); inp.type = 'text'; inp.value = l.name; nm.replaceWith(inp); inp.focus(); inp.select(); const done = () => { l.name = inp.value.trim() || l.name; renderLayers(); pushHistory(); if (tool === 'land') buildOptbar(); }; inp.onblur = done; inp.onkeydown = (e) => { if (e.key === 'Enter') inp.blur(); e.stopPropagation(); }; };
+    li.append(eye, lock, nm);
+    li.onclick = () => { doc.activeLayer = l.id; renderLayers(); if (tool === 'land') buildOptbar(); };
+    ul.appendChild(li);
+  }
+  $('#lyOpacity').value = activeLayer().opacity ?? 1;
+}
+function moveLayer(dir) { const i = doc.layers.indexOf(activeLayer()); const j = i + dir; if (j < 0 || j >= doc.layers.length) return; const a = doc.layers; [a[i], a[j]] = [a[j], a[i]]; renderLayers(); requestDraw(); pushHistory(); }
+
+// ---------------- properties panel ----------------
+function renderProps() {
+  const body = $('#propsBody'); body.innerHTML = '';
+  const it = sel && findItem(sel.itemId);
+  if (!it) { const p = document.createElement('p'); p.className = 'note'; p.textContent = t('noSel'); body.appendChild(p); return; }
+  const layer = findItemLayer(it.id);
+  const upd = (commit) => { markDirty(layer); if (commit) pushHistory(); };
+  const row = (...els) => { const r = document.createElement('div'); r.className = 'row'; r.append(...els); body.appendChild(r); return r; };
+  if (it.type === 'text') {
+    const ta = document.createElement('textarea'); ta.id = 'propText'; ta.value = it.text; ta.oninput = () => { it.text = ta.value; upd(false); }; ta.onchange = () => upd(true); ta.onkeydown = e => e.stopPropagation(); body.appendChild(ta);
+    row(ctlSelect(t('font'), it, 'font', fontOptions().concat(fontOptions().some(f => f[0] === it.font) ? [] : [[it.font, it.font]]), upd));
+    const cf = document.createElement('input'); cf.type = 'text'; cf.placeholder = t('customFont'); cf.style.flex = '1'; cf.onkeydown = e => e.stopPropagation(); cf.onchange = () => { if (cf.value.trim()) { it.font = cf.value.trim(); renderProps(); upd(true); } };
+    row(cf, ctlButton(t('uploadFont'), () => { $('#fileFont').click(); }));
+    row(ctlRange(t('size'), it, 'size', 4, Math.round(Math.min(doc.width, doc.height) / 4), 1, upd), ctlColor(t('color'), it, 'color', upd));
+    row(ctlCheck(t('bold'), it, 'bold', upd), ctlCheck(t('italic'), it, 'italic', upd), ctlCheck(t('halo'), it, 'halo', upd), ctlColor('', it, 'haloColor', upd));
+    row(ctlRange(t('curve'), it, 'curve', -1, 1, 0.01, upd, x => Math.round(x * 100)), ctlRange(t('spacing'), it, 'spacing', -0.1, 0.6, 0.01, upd, x => Math.round(x * 100)));
+  } else if (it.type === 'stamp') {
+    const nm = document.createElement('b'); nm.textContent = it.custom ? (doc.assets.stamps[it.custom]?.name || '') : stampName(it.key); row(nm);
+    const sc = { v: 1 }; const w0 = it.w, h0 = it.h;
+    if (!STAMP_MAP[it.key]?.frame) row(ctlRange(t('scale'), sc, 'v', 0.2, 3, 0.01, (c) => { it.w = r1(w0 * sc.v); it.h = r1(h0 * sc.v); upd(c); if (c) renderProps(); }, x => Math.round(x * 100) + '%'));
+    row(ctlButton(t('flipH'), () => { it.flipX = !it.flipX; upd(true); }), ctlButton(t('flipV'), () => { it.flipY = !it.flipY; upd(true); }));
+    if (!it.custom) { const ink = { ink: it.ink || PALETTES[doc.style].ink }; row(ctlColor(t('inkColor'), ink, 'ink', (c) => { it.ink = ink.ink; upd(c); }), ctlButton(t('resetInk'), () => { delete it.ink; upd(true); renderProps(); })); }
+  }
+  const rot = row(ctlRange(t('rot'), it, 'rot', -180, 180, 1, upd, x => x + '°'));
+  if (it.opacity == null) it.opacity = 1;
+  rot.append(ctlRange(t('opacity'), it, 'opacity', 0.05, 1, 0.01, upd));
+  // move to layer
+  const lsel = document.createElement('select'); for (const l of doc.layers.slice().reverse()) { const o = document.createElement('option'); o.value = l.id; o.textContent = l.name; lsel.appendChild(o); } lsel.value = layer.id;
+  lsel.onchange = () => { const to = layerById(lsel.value); if (to.locked) { lsel.value = layer.id; return; } layer.items = layer.items.filter(i => i !== it); to.items.push(it); markDirty(layer); markDirty(to); select(to, it); pushHistory(); };
+  const lab = document.createElement('label'); lab.append(t('moveLayer') + ' ', lsel);
+  row(lab);
+  row(ctlButton(t('back'), () => { const a = layer.items; const i = a.indexOf(it); if (i > 0) { [a[i - 1], a[i]] = [a[i], a[i - 1]]; upd(true); } }), ctlButton(t('front'), () => { const a = layer.items; const i = a.indexOf(it); if (i < a.length - 1) { [a[i + 1], a[i]] = [a[i], a[i + 1]]; upd(true); } }), ctlButton(t('dup'), duplicateSelected), ctlButton(t('del'), deleteSelected));
+}
+function renderPropsValues() { /* lightweight: re-render props occasionally during drag */ clearTimeout(renderPropsValues._t); renderPropsValues._t = setTimeout(renderProps, 120); }
+
+// ---------------- dialogs ----------------
+function info(title, text) { $('#infoTitle').textContent = title; $('#infoText').textContent = text; $('#dlgInfo').showModal(); }
+$('#infoOk').onclick = () => $('#dlgInfo').close();
+let canvasMode = 'new';
+function openCanvasDlg(mode) {
+  canvasMode = mode; const d = $('#dlgCanvas');
+  $('#cvTitle').textContent = mode === 'new' ? t('newDoc') : t('resize');
+  const ps = $('#cvPreset'); ps.innerHTML = ''; for (const [k, n, w, h] of PRESETS) { const o = document.createElement('option'); o.value = k; o.textContent = n || t('custom'); ps.appendChild(o); }
+  const w = mode === 'new' ? 3508 : doc.width, h = mode === 'new' ? 2480 : doc.height;
+  $('#cvW').value = w; $('#cvH').value = h; $('#cvName').value = mode === 'new' ? t('untitled') : doc.title;
+  const m = PRESETS.find(p => p[2] === w && p[3] === h); ps.value = m ? m[0] : 'custom';
+  $('#cvStyleRow').style.display = mode === 'new' ? '' : 'none'; $('#cvNote').style.display = mode === 'new' ? 'none' : '';
+  $('#cvStyle').value = doc ? doc.style : 'ink';
+  d.showModal();
+}
+$('#cvPreset').onchange = () => { const p = PRESETS.find(p => p[0] === $('#cvPreset').value); if (p && p[2]) { $('#cvW').value = p[2]; $('#cvH').value = p[3]; } };
+$('#cvCancel').onclick = () => $('#dlgCanvas').close();
+$('#cvOk').onclick = () => {
+  const w = clamp(Math.round(+$('#cvW').value || 3508), 200, 12000), h = clamp(Math.round(+$('#cvH').value || 2480), 200, 12000);
+  $('#dlgCanvas').close();
+  if (canvasMode === 'new') { const st = $('#cvStyle').value; setDoc(newDoc(w, h, st, $('#cvName').value.trim() || t('untitled'))); applyToolColors(st); fileHandle = null; pushHistory(); }
+  else { resizeCanvas(w, h); doc.title = $('#cvName').value.trim() || doc.title; pushHistory(); }
+};
+function resizeCanvas(w, h) {
+  const dx = (w - doc.width) / 2, dy = (h - doc.height) / 2;
+  for (const l of doc.layers) for (const it of l.items) {
+    if (it.type === 'stamp' && STAMP_MAP[it.key]?.frame) { it.x = w / 2; it.y = h / 2; it.w = w; it.h = h; continue; }
+    if (it.x != null) { it.x = r1(it.x + dx); it.y = r1(it.y + dy); }
+    if (it.pts) it.pts = it.pts.map(p => { const q = p.slice(); q[0] = r1(p[0] + dx); q[1] = r1(p[1] + dy); return q; });
+  }
+  doc.width = w; doc.height = h; caches.clear(); paperCache = null; fitView(); updateStatusSize(); buildOptbar();
+}
+// paper
+function openPaperDlg() {
+  const g = $('#paperGrid'); g.innerHTML = '';
+  for (const k of PAPER_KEYS) {
+    const d = document.createElement('div'); d.className = 'pp'; d.classList.toggle('on', doc.paper.type === k);
+    const c = makeCanvas(180, 96); renderPaper(c.getContext('2d'), 180, 96, { type: k, seed: doc.paper.seed }, 600);
+    if (PAPERS[k].none) { const x = c.getContext('2d'); for (let i = 0; i < 18; i++) for (let j = 0; j < 10; j++) { x.fillStyle = (i + j) % 2 ? '#ccc' : '#fff'; x.fillRect(i * 10, j * 10, 10, 10); } }
+    d.append(c, document.createTextNode(t('paper_' + k)));
+    d.onclick = () => { doc.paper.type = k; doc.paper.color = null; openPaperDlg(); requestDraw(); };
+    g.appendChild(d);
+  }
+  $('#ppColor').value = paperBaseColor(doc.paper);
+  if (!$('#dlgPaper').open) $('#dlgPaper').showModal();
+}
+$('#ppColor').oninput = () => { doc.paper.color = $('#ppColor').value; requestDraw(); };
+$('#ppColorReset').onclick = () => { doc.paper.color = null; openPaperDlg(); requestDraw(); };
+$('#ppReseed').onclick = () => { doc.paper.seed = Math.floor(Math.random() * 1e6); openPaperDlg(); requestDraw(); };
+$('#ppOk').onclick = () => { $('#dlgPaper').close(); pushHistory(); };
+// export
+function updateExportInfo() {
+  const s = +$('#exScale').value; const f = $('#exFormat').value;
+  $('#exSize').textContent = `${Math.round(doc.width * s)} × ${Math.round(doc.height * s)} px`;
+  $('#exQRow').style.display = f === 'jpg' ? '' : 'none'; $('#exTRow').style.display = f === 'png' ? '' : 'none';
+  $('#exQVal').textContent = Math.round(+$('#exQuality').value * 100);
+}
+['exScale', 'exFormat', 'exQuality'].forEach(id => $('#' + id).addEventListener('input', updateExportInfo));
+$('#exCancel').onclick = () => $('#dlgExport').close();
+$('#exGo').onclick = async () => {
+  const s = +$('#exScale').value, f = $('#exFormat').value, q = +$('#exQuality').value, tr = $('#exTransparent').checked && f === 'png';
+  $('#dlgExport').close(); await exportImage(f, s, q, tr);
+};
+async function exportImage(format = 'png', scale = 1, quality = 0.92, transparent = false) {
+  const W = Math.round(doc.width * scale), H = Math.round(doc.height * scale);
+  if (W > 16000 || H > 16000 || W * H > 200e6) { toast(t('tooBig'), 4000); return null; }
+  toast(t('exporting'), 60000); await new Promise(r => setTimeout(r, 30));
+  await document.fonts.ready;
+  const bg = format === 'jpg' && PAPERS[doc.paper.type]?.none ? '#ffffff' : null;
+  const c = renderDocument(doc, scale, { transparent, background: bg });
+  const blob = await new Promise(r => c.toBlob(r, format === 'jpg' ? 'image/jpeg' : 'image/png', quality));
+  const name = safeName(doc.title) + (scale !== 1 ? `@${scale}x` : '') + (format === 'jpg' ? '.jpg' : '.png');
+  window.__lastExport = { size: blob.size, type: blob.type, w: W, h: H, name };
+  downloadBlob(blob, name); toast(t('exported'));
+  return blob;
+}
+const safeName = (s) => (s || 'map').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'map';
+
+// ---------------- file ops ----------------
+async function saveProject(as = false) {
+  const data = serialize(); const name = safeName(doc.title) + '.fmap.json';
+  try {
+    if (window.showSaveFilePicker && window.isSecureContext && !window.__noFSA) {
+      if (!fileHandle || as) fileHandle = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'Fantasy map project', accept: { 'application/json': ['.json'] } }] });
+      const w = await fileHandle.createWritable(); await w.write(data); await w.close();
+    } else downloadBlob(new Blob([data], { type: 'application/json' }), name);
+    await store.saveAutosave(data); toast(t('saved'));
+  } catch (e) { if (e.name !== 'AbortError') { console.warn(e); downloadBlob(new Blob([data], { type: 'application/json' }), name); } }
+}
+async function openProjectText(txt) {
+  let o; try { o = JSON.parse(txt); } catch { toast(t('badFile'), 3000); return false; }
+  if (!o || !Array.isArray(o.layers) || !o.width) { toast(t('badFile'), 3000); return false; }
+  o.assets = o.assets || { stamps: {}, fonts: {} }; o.assets.stamps = o.assets.stamps || {}; o.assets.fonts = o.assets.fonts || {};
+  o.paper = o.paper || { type: 'parchment', seed: 1 }; o.style = o.style || 'ink';
+  for (const l of o.layers) { l.id = l.id || uid(); l.items = l.items || []; for (const it of l.items) it.id = it.id || uid(); if (l.visible == null) l.visible = true; }
+  if (!o.layers.find(l => l.id === o.activeLayer)) o.activeLayer = o.layers[o.layers.length - 1]?.id;
+  setDoc(o); await loadAssets(); markAllDirty(); history = []; hIdx = -1; pushHistory(); return true;
+}
+$('#fileOpen').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; const txt = await readFileAs(f); if (await openProjectText(txt)) fileHandle = null; e.target.value = ''; };
+async function openProject() {
+  if (window.showOpenFilePicker && !window.__noFSA) {
+    try { const [h] = await window.showOpenFilePicker({ types: [{ description: 'Fantasy map project', accept: { 'application/json': ['.json'] } }] }); const f = await h.getFile(); if (await openProjectText(await f.text())) fileHandle = h; return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  $('#fileOpen').click();
+}
+$('#fileStamp').onchange = async (e) => { await addCustomStamps([...e.target.files]); e.target.value = ''; };
+$('#fileFont').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return; const fam = f.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
+  const data = await readFileAs(f, 'dataurl'); doc.assets.fonts[fam] = data; await registerFont(fam, data);
+  const it = sel && findItem(sel.itemId); if (it && it.type === 'text') { it.font = fam; markDirty(findItemLayer(it.id)); pushHistory(); } else opts.text.font = fam;
+  renderProps(); buildOptbar(); e.target.value = ''; scheduleAutosave();
+};
+
+// ---------------- misc UI ----------------
+let toastT = null;
+function toast(msg, ms = 2200) { const el = $('#toast'); el.textContent = msg; el.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('show'), ms); }
+function status(msg) { $('#stMsg').textContent = msg; clearTimeout(status._t); status._t = setTimeout(() => ($('#stMsg').textContent = ''), 2500); }
+function updateStatusSize() { $('#stSize').textContent = `${doc.width} × ${doc.height} px`; }
+function applyToolColors(style) { const c = THEME_TOOL_COLORS[style]; opts.pen.color = c.pen; opts.water.color = c.water; opts.river.color = c.river; opts.road.color = c.road; opts.text.color = c.text; opts.text.haloColor = c.halo; saveOpts(); }
+function refreshAll() { $('#selStyle').value = doc.style; renderLayers(); renderProps(); buildStampPanel(); buildOptbar(); updateStatusSize(); requestDraw(); }
+function setDoc(d) { doc = d; sel = null; caches.clear(); paperCache = null; refreshAll(); fitView(); }
+function applyLangUI() { applyI18n(); buildToolbar(); refreshAll(); $('#btnLang').textContent = getLang() === 'ru' ? 'RU · en' : 'EN · ru'; }
+
+$('#btnNew').onclick = () => { if (confirm(t('confirmNew'))) openCanvasDlg('new'); };
+$('#btnOpen').onclick = openProject;
+$('#btnSave').onclick = () => saveProject(false);
+$('#btnSaveAs').onclick = () => saveProject(true);
+$('#btnExport').onclick = () => { updateExportInfo(); $('#dlgExport').showModal(); };
+$('#btnUndo').onclick = undo; $('#btnRedo').onclick = redo;
+$('#btnCanvas').onclick = () => openCanvasDlg('resize');
+$('#btnPaper').onclick = openPaperDlg;
+$('#btnHelp').onclick = () => info(t('help'), t('helpText') + '\n\n' + t('storage'));
+$('#btnLang').onclick = () => { setLang(getLang() === 'ru' ? 'en' : 'ru'); applyLangUI(); };
+$('#selStyle').onchange = () => {
+  doc.style = $('#selStyle').value;
+  if (confirm(t('applyTheme'))) { doc.paper.type = doc.style === 'pastel' ? 'cream' : 'parchment'; doc.paper.color = null; for (const l of doc.layers) delete l.land; applyToolColors(doc.style); }
+  caches.clear(); paperCache = null; refreshAll(); pushHistory();
+};
+$('#lyAdd').onclick = () => { const l = makeLayer(`${t('layer')} ${doc.layers.length + 1}`, null); const i = doc.layers.indexOf(activeLayer()); doc.layers.splice(i + 1, 0, l); doc.activeLayer = l.id; renderLayers(); pushHistory(); };
+$('#lyDup').onclick = () => { const a = activeLayer(); const l = JSON.parse(JSON.stringify(a)); l.id = uid(); l.name = a.name + ' +'; l.role = null; l.items.forEach(i => (i.id = uid())); doc.layers.splice(doc.layers.indexOf(a) + 1, 0, l); doc.activeLayer = l.id; renderLayers(); requestDraw(); pushHistory(); };
+$('#lyDel').onclick = () => { if (doc.layers.length <= 1) return; const a = activeLayer(); if (a.items.length && !confirm(t('delLayer') + ' «' + a.name + '»?')) return; const i = doc.layers.indexOf(a); doc.layers.splice(i, 1); caches.delete(a.id); doc.activeLayer = doc.layers[Math.max(0, i - 1)].id; sel = null; renderLayers(); renderProps(); requestDraw(); pushHistory(); };
+$('#lyUp').onclick = () => moveLayer(1); $('#lyDown').onclick = () => moveLayer(-1);
+$('#lyOpacity').oninput = () => { activeLayer().opacity = +$('#lyOpacity').value; requestDraw(); };
+$('#lyOpacity').onchange = () => pushHistory();
+
+// keyboard
+window.addEventListener('keydown', (e) => {
+  const tag = (e.target.tagName || '').toLowerCase(); if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+  const k = e.key.toLowerCase(); const mod = e.ctrlKey || e.metaKey;
+  if (mod && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+  if (mod && k === 'y') { e.preventDefault(); redo(); return; }
+  if (mod && k === 's') { e.preventDefault(); saveProject(e.shiftKey); return; }
+  if (mod && k === 'o') { e.preventDefault(); openProject(); return; }
+  if (mod && k === 'd') { e.preventDefault(); duplicateSelected(); return; }
+  if (mod && k === 'e') { e.preventDefault(); $('#btnExport').click(); return; }
+  if (mod) return;
+  if (e.code === 'Space') { spaceDown = true; view$.style.cursor = 'grab'; e.preventDefault(); return; }
+  if (k === 'delete' || k === 'backspace') { deleteSelected(); return; }
+  const map = { v: 'select', h: 'hand', p: 'pen', b: 'pen', l: 'land', w: 'water', e: 'eraser', r: 'river', d: 'road', s: 'stamp', t: 'text' };
+  if (map[k]) { setTool(map[k]); return; }
+  if (k === '[' || k === ']') { const o = opts[tool]; if (o && o.size != null && tool !== 'stamp') { o.size = Math.max(1, Math.round(o.size * (k === ']' ? 1.2 : 1 / 1.2))); saveOpts(); buildOptbar(); requestDraw(); } return; }
+  if (k === '0') { fitView(); return; }
+  if (k === '+' || k === '=') { const r = view$.getBoundingClientRect(); zoomAt(r.width / 2, r.height / 2, 1.25); }
+  if (k === '-') { const r = view$.getBoundingClientRect(); zoomAt(r.width / 2, r.height / 2, 0.8); }
+  const it = sel && findItem(sel.itemId);
+  if (it && e.key.startsWith('Arrow')) { const st = (e.shiftKey ? 10 : 1) * unit() * 2; if (e.key === 'ArrowLeft') it.x -= st; if (e.key === 'ArrowRight') it.x += st; if (e.key === 'ArrowUp') it.y -= st; if (e.key === 'ArrowDown') it.y += st; markDirty(findItemLayer(it.id)); e.preventDefault(); clearTimeout(window.__nudgeT); window.__nudgeT = setTimeout(pushHistory, 400); }
+});
+window.addEventListener('keyup', (e) => { if (e.code === 'Space') { spaceDown = false; markTool(); } });
+window.addEventListener('resize', resizeView);
+document.fonts.addEventListener('loadingdone', () => markAllDirty());
+
+// ---------------- PWA ----------------
+let deferredPrompt = null;
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredPrompt = e; window.__installable = true; $('#btnInstall').style.display = ''; });
+window.addEventListener('appinstalled', () => { deferredPrompt = null; $('#btnInstall').style.display = 'none'; toast(t('installed')); });
+$('#btnInstall').onclick = async () => {
+  if (deferredPrompt) { deferredPrompt.prompt(); const r = await deferredPrompt.userChoice.catch(() => null); deferredPrompt = null; if (r && r.outcome === 'accepted') $('#btnInstall').style.display = 'none'; }
+  else info(t('install'), t('installHelp'));
+};
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').then(reg => { window.__swReg = reg; navigator.serviceWorker.ready.then(() => status(t('offlineReady'))); }).catch(e => console.warn('SW', e));
+}
+
+if ('launchQueue' in window) {
+  window.launchQueue.setConsumer(async (params) => { if (params.files && params.files.length) { const h = params.files[0]; const f = await h.getFile(); if (await openProjectText(await f.text())) fileHandle = h; } });
+}
+
+// ---------------- boot ----------------
+async function boot() {
+  setLang(getLang()); applyI18n(); buildToolbar();
+  if (standalone()) $('#btnInstall').style.display = 'none';
+  await Promise.all(BUNDLED_FONTS.map(f => document.fonts.load(`400 24px "${f}"`).catch(() => { })));
+  resizeView();
+  let restored = false;
+  try {
+    const saved = await store.loadAutosave();
+    if (saved && !new URLSearchParams(location.search).has('fresh')) restored = await openProjectText(saved);
+    if (restored) toast(t('restored'));
+  } catch (e) { console.warn(e); }
+  if (!restored) { setDoc(newDoc()); history = []; hIdx = -1; pushHistory(); }
+  applyLangUI(); setTool(tool); fitView();
+  new ResizeObserver(resizeView).observe($('#stage'));
+}
+boot();
+
+// test / automation hook
+window.__fmap = {
+  get doc() { return doc; }, setTool, select, undo, redo, exportImage, serialize, openProjectText, view, fitView, toDoc, toScreen,
+  layers: () => doc.layers.map(l => ({ name: l.name, items: l.items.length, visible: l.visible, locked: l.locked })),
+  history: () => ({ idx: hIdx, len: history.length }), opts
+};
