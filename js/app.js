@@ -142,6 +142,36 @@ function drawOverlay(g, d) {
 }
 
 const toolSize = () => (tool === 'river' && opts.river.mode === 'channel' ? opts.river.chSize : opts[tool].size);
+
+// ---------------- land layer targeting & silent-failure warnings ----------------
+// The land brush always paints on the «Суша» (land) layer unless the user explicitly selected another layer
+// that is meant for land (never a hidden/locked one).
+let landLayerChosenByUser = false;
+function landTarget() {
+  const a = activeLayer();
+  if (landLayerChosenByUser || a.role === 'land') return a;
+  return doc.layers.find(l => l.role === 'land') || a;
+}
+const rgb = (hex) => { const n = parseInt((hex || '#000000').slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
+function colorDist(a, b) { const x = rgb(a), y = rgb(b); return Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]); }
+function warnLandIssues(layer, item) {
+  const msgs = [];
+  if ((layer.opacity ?? 1) < 0.05) msgs.push(t('wLayerOpacity').replace('%s', layer.name));
+  const li = doc.layers.indexOf(layer);
+  for (let k = li + 1; k < doc.layers.length; k++) { const u = doc.layers[k]; if (u.visible && (u.opacity ?? 1) > 0.5 && u.items.some(i => i.type === 'fill' && (i.opacity ?? 1) > 0.5)) { msgs.push(t('wCovered').replace('%s', u.name)); break; } }
+  const L = layer.land || LAND_DEFAULTS[doc.style];
+  if (item.mode === 'erase') msgs.push(t('wEraseMode'));
+  else {
+    if ((L.alpha ?? 1) < 0.05 && (L.coastWidth ?? 1) < 0.2) msgs.push(t('wInvisibleLand'));
+    else if ((L.alpha ?? 1) < 0.3 && colorDist(L.color, paperBaseColor(doc.paper)) < 22 && (L.coastWidth ?? 1) < 0.6) msgs.push(t('wSameColor'));
+  }
+  if (tool === 'land' && opts.land.shape === 'brush' && opts.land.size * view.zoom < 1.5) msgs.push(t('wTinyBrush'));
+  // off-canvas?
+  const pts = item.pts || [];
+  if (pts.length && pts.every(p => p[0] < -50 || p[1] < -50 || p[0] > doc.width + 50 || p[1] > doc.height + 50)) msgs.push(t('wOffCanvas'));
+  if (msgs.length) toast(msgs.join(' '), 6500);
+}
+
 // ---------------- items ----------------
 function findItem(id) { for (const l of doc.layers) { const it = l.items.find(i => i.id === id); if (it) return it; } return null; }
 function findItemLayer(id) { return doc.layers.find(l => l.items.some(i => i.id === id)); }
@@ -202,7 +232,7 @@ function zoomAt(sx, sy, f) { const [x, y] = toDoc(sx, sy); view.zoom = clamp(vie
 function evPos(e) { const r = view$.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
 
 function onDown(e) {
-  view$.setPointerCapture(e.pointerId); pointers.set(e.pointerId, evPos(e));
+  capturePointer(e.pointerId, e.pointerType); pointers.set(e.pointerId, evPos(e));
   const [sx, sy] = evPos(e); const [x, y] = toDoc(sx, sy);
   if (pointers.size === 2) { const ps = [...pointers.values()]; live = { kind: 'pinch', d0: Math.hypot(ps[0][0] - ps[1][0], ps[0][1] - ps[1][1]), z0: view.zoom, c0: [(ps[0][0] + ps[1][0]) / 2, (ps[0][1] + ps[1][1]) / 2], o0: [view.ox, view.oy] }; return; }
   if (e.button === 1 || e.button === 2 || spaceDown || tool === 'hand') { live = { kind: 'pan', sx, sy, ox: view.ox, oy: view.oy }; return; }
@@ -216,8 +246,8 @@ function onDown(e) {
     return;
   }
   const channel = tool === 'river' && opts.river.mode === 'channel';
-  const layer = channel ? (doc.layers.find(l => l.role === 'land') || activeLayer()) : activeLayer();
-  if (!layer.visible || layer.locked) { toast(layer.locked ? '🔒 ' + layer.name : '👁 ' + layer.name); return; }
+  const layer = channel ? (doc.layers.find(l => l.role === 'land') || activeLayer()) : (tool === 'land' ? landTarget() : activeLayer());
+  if (!layer.visible || layer.locked) { toast((layer.locked ? '🔒 ' : '👁 ') + t(layer.locked ? 'layerLocked' : 'layerHidden').replace('%s', layer.name), 5000); return; }
   if (tool === 'text') {
     const hit = hitTest(x, y);
     if (hit && hit.item.type === 'text') { select(hit.layer, hit.item); live = { kind: 'move', item: hit.item, layerId: hit.layer.id, sx: x, sy: y, ix: hit.item.x, iy: hit.item.y }; return; }
@@ -295,6 +325,7 @@ function scatterAt(x, y) {
 function onMove(e) {
   const [sx, sy] = evPos(e); if (pointers.has(e.pointerId)) pointers.set(e.pointerId, [sx, sy]);
   const [x, y] = toDoc(sx, sy); hover = [x, y];
+  if (checkLostRelease(e)) { requestDraw(); return; }
   if (!live) { requestDraw(); return; }
   if (live.kind === 'pinch' && pointers.size === 2) { const ps = [...pointers.values()]; const dd = Math.hypot(ps[0][0] - ps[1][0], ps[0][1] - ps[1][1]); const c = [(ps[0][0] + ps[1][0]) / 2, (ps[0][1] + ps[1][1]) / 2]; const z = clamp(live.z0 * dd / live.d0, 0.02, 8); const dx = (live.c0[0] - live.o0[0]) / live.z0, dy = (live.c0[1] - live.o0[1]) / live.z0; view.zoom = z; view.ox = c[0] - dx * z; view.oy = c[1] - dy * z; requestDraw(); return; }
   if (live.kind === 'pan') { view.ox = live.ox + sx - live.sx; view.oy = live.oy + sy - live.sy; requestDraw(); return; }
@@ -320,11 +351,43 @@ function onMove(e) {
 }
 function onUp(e) {
   pointers.delete(e.pointerId);
+  finishLive();
+}
+// ---- robust pointer handling (pen / tablet drivers may drop capture or events) ----
+let capturedId = null, lastPointerType = 'mouse';
+function capturePointer(id, ptype) {
+  lastPointerType = ptype || 'mouse';
+  try { view$.setPointerCapture(id); capturedId = id; } catch (err) { capturedId = null; }
+}
+function endCapture() {
+  if (capturedId == null) return;
+  try { view$.releasePointerCapture(capturedId); } catch { }
+  capturedId = null;
+}
+function onLostCapture(e) {
+  capturedId = null;
+  if (!live || live.kind === 'pinch' || live.kind === 'pan') { live = null; pointers.delete(e.pointerId); return; }
+  // The stroke continues while the button is held; it is finished on pointerup (window) or when a move shows the button released.
+  pointers.delete(e.pointerId);
+}
+view$.addEventListener('lostpointercapture', onLostCapture);
+view$.addEventListener('pointercancel', (e) => { pointers.delete(e.pointerId); finishLive(); endCapture(); });
+window.addEventListener('pointerup', (e) => { if (e.target !== view$) { pointers.delete(e.pointerId); if (live) finishLive(); endCapture(); } });
+window.addEventListener('blur', () => { if (live) finishLive(); pointers.clear(); endCapture(); });
+// If a stroke is in progress but a move arrives with no button pressed, the release was lost -> finish the stroke.
+function checkLostRelease(e) {
+  if (live && live.kind !== 'pinch' && e.pointerType !== 'touch' && (e.buttons & 7) === 0 && e.buttons !== undefined) {
+    pointers.clear(); finishLive(); endCapture(); return true;
+  }
+  return false;
+}
+function finishLive(opts_ = {}) {
+  if (swPendingReload && (!live || live.kind === 'stroke' || live.kind === 'lasso' || live.kind === 'scatter')) setTimeout(() => { if (!live) tryUpdateReload(); }, 50);
   if (!live) return; const L = live; live = null;
   if (L.kind === 'pinch' || L.kind === 'pan') { requestDraw(); return; }
   const layer = layerById(L.layerId);
-  if (L.kind === 'stroke') { const it = L.item; if (it.pts.every(p => p.length === 3 && p[2] === 1)) it.pts = it.pts.map(p => [p[0], p[1]]); layer.items.push(it); markDirty(layer); pushHistory(); return; }
-  if (L.kind === 'lasso') { if (L.item.pts.length > 2) { layer.items.push(L.item); markDirty(layer); pushHistory(); } requestDraw(); return; }
+  if (L.kind === 'stroke') { const it = L.item; if (it.pts.every(p => p.length === 3 && p[2] === 1)) it.pts = it.pts.map(p => [p[0], p[1]]); layer.items.push(it); markDirty(layer); pushHistory(); if (it.type === 'land') warnLandIssues(layer, it); return; }
+  if (L.kind === 'lasso') { if (L.item.pts.length > 2) { layer.items.push(L.item); markDirty(layer); pushHistory(); warnLandIssues(layer, L.item); } else toast(t('wLassoShort'), 4000); requestDraw(); return; }
   if (L.kind === 'scatter') { L.batch.sort((a, b) => a.y - b.y); layer.items.push(...L.batch); markDirty(layer); if (L.batch.length) pushHistory(); return; }
   if (L.moved) { markDirty(layer); pushHistory(); renderProps(); }
 }
@@ -396,10 +459,10 @@ function buildOptbar() {
   if (tool === 'land') {
     ob.append(ctlSeg(o, 'mode', [['add', t('add')], ['erase', t('erase')]], sv), ctlSeg(o, 'shape', [['brush', t('brush')], ['lasso', t('lasso')]], () => { sv(); buildOptbar(); }));
     if (o.shape === 'brush') ob.append(ctlRange(t('size'), o, 'size', 4, maxSize, 1, sv)); else ob.append(ctlRange(t('rough'), o, 'rough', 0, 1, 0.01, sv));
-    const layer = activeLayer();
+    const layer = landTarget();
     const L = layer.land ? layer.land : { ...(LAND_DEFAULTS[doc.style]) };
     const upd = (commit) => { layer.land = L; markDirty(layer); if (commit) pushHistory(); };
-    const sep = document.createElement('span'); sep.className = 'ttl'; sep.textContent = '· ' + layer.name; ob.append(sep);
+    const sep = document.createElement('span'); sep.className = 'ttl'; sep.textContent = '· ' + t('drawsOn') + ' «' + landTarget().name + '»'; ob.append(sep);
     ob.append(ctlColor(t('landColor'), L, 'color', upd), ctlRange(t('landAlpha'), L, 'alpha', 0, 1, 0.01, upd), ctlRange(t('coast'), L, 'coastWidth', 0, 12, 0.2, upd, x => x), ctlColor(t('coastColor'), L, 'coastColor', upd),
       ctlRange(t('rings'), L, 'rings', 0, 10, 1, upd), ctlRange(t('ringGap'), L, 'ringGap', 3, 60, 0.5, upd, x => x), ctlRange(t('ringWidth'), L, 'ringWidth', 0.3, 6, 0.1, upd, x => x), ctlColor(t('ringColor'), L, 'ringColor', upd),
       ctlCheck(t('glow'), L, 'glow', upd), ctlColor('', L, 'glowColor', upd), ctlCheck(t('shade'), L, 'shade', upd), ctlColor('', L, 'shadeColor', upd));
@@ -487,7 +550,7 @@ function renderLayers() {
     const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = l.name + (l.items.length ? ` · ${l.items.length}` : ''); nm.title = t('rename');
     nm.ondblclick = () => { const inp = document.createElement('input'); inp.type = 'text'; inp.value = l.name; nm.replaceWith(inp); inp.focus(); inp.select(); const done = () => { l.name = inp.value.trim() || l.name; renderLayers(); pushHistory(); if (tool === 'land') buildOptbar(); }; inp.onblur = done; inp.onkeydown = (e) => { if (e.key === 'Enter') inp.blur(); e.stopPropagation(); }; };
     li.append(eye, lock, nm);
-    li.onclick = () => { doc.activeLayer = l.id; renderLayers(); if (tool === 'land') buildOptbar(); };
+    li.onclick = () => { doc.activeLayer = l.id; landLayerChosenByUser = true; renderLayers(); if (tool === 'land' || tool === 'river') buildOptbar(); };
     ul.appendChild(li);
   }
   $('#lyOpacity').value = activeLayer().opacity ?? 1;
@@ -700,6 +763,20 @@ window.addEventListener('keyup', (e) => { if (e.code === 'Space') { spaceDown = 
 window.addEventListener('resize', resizeView);
 document.fonts.addEventListener('loadingdone', () => markAllDirty());
 
+
+// ---------------- reset tool settings (keeps the map) ----------------
+$('#btnResetTools').onclick = () => {
+  opts = defaultsOpts(); applyToolColors(doc.style);
+  localStorage.removeItem('fmap-opts'); saveOpts();
+  landLayerChosenByUser = false;
+  const land = doc.layers.find(l => l.role === 'land');
+  if (land) doc.activeLayer = land.id;
+  let changedLayers = false;
+  for (const l of doc.layers) { if (!l.visible || l.locked || (l.opacity ?? 1) < 1) changedLayers = true; l.visible = true; l.locked = false; l.opacity = 1; }
+  fitView(); refreshAll(); if (changedLayers) pushHistory();
+  toast(t('resetDone'), 4000);
+};
+
 // ---------------- PWA ----------------
 let deferredPrompt = null;
 const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
@@ -710,8 +787,42 @@ $('#btnInstall').onclick = async () => {
   else info(t('install'), t('installHelp'));
 };
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  navigator.serviceWorker.register('sw.js').then(reg => { window.__swReg = reg; navigator.serviceWorker.ready.then(() => status(t('offlineReady'))); }).catch(e => console.warn('SW', e));
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(watchRegistration).catch(e => console.warn('SW', e));
 }
+
+// ---------------- service worker updates ----------------
+let updateShown = false;
+function showUpdateBar() { if (updateShown) return; updateShown = true; $('#updateBar').hidden = false; }
+function watchRegistration(reg) {
+  window.__swReg = reg;
+  if (reg.waiting && navigator.serviceWorker.controller) showUpdateBar();
+  reg.addEventListener('updatefound', () => {
+    const nw = reg.installing; if (!nw) return;
+    nw.addEventListener('statechange', () => { if (nw.state === 'installed' && navigator.serviceWorker.controller) showUpdateBar(); });
+  });
+  const check = () => reg.update().catch(() => { });
+  setInterval(check, 30 * 60 * 1000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+}
+let reloadingForUpdate = false; const hadController = 'serviceWorker' in navigator && !!navigator.serviceWorker.controller;
+let swPendingReload = false;
+function tryUpdateReload() {
+  if (reloadingForUpdate) return;
+  if (live) { swPendingReload = true; return; } // never interrupt a stroke
+  reloadingForUpdate = true;
+  let done = false; const go = () => { if (!done) { done = true; location.reload(); } };
+  setTimeout(go, 1500); // never hang if storage is slow
+  Promise.resolve(store.saveAutosave(serialize())).then(go, go);
+}
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('controllerchange', () => {
+  if (!hadController) return; // first install on a fresh visit: nothing to update
+  tryUpdateReload();
+});
+$('#btnUpdateReload').onclick = () => {
+  const reg = window.__swReg;
+  if (reg && reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' }); else location.reload();
+};
+$('#btnUpdateLater').onclick = () => { $('#updateBar').hidden = true; };
 
 if ('launchQueue' in window) {
   window.launchQueue.setConsumer(async (params) => { if (params.files && params.files.length) { const h = params.files[0]; const f = await h.getFile(); if (await openProjectText(await f.text())) fileHandle = h; } });
@@ -739,5 +850,5 @@ boot();
 window.__fmap = {
   get doc() { return doc; }, setTool, select, undo, redo, exportImage, serialize, openProjectText, view, fitView, toDoc, toScreen,
   layers: () => doc.layers.map(l => ({ name: l.name, items: l.items.length, visible: l.visible, locked: l.locked })),
-  history: () => ({ idx: hIdx, len: history.length }), opts
+  history: () => ({ idx: hIdx, len: history.length }), get opts() { return opts; }
 };

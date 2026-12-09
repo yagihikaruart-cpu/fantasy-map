@@ -1,5 +1,11 @@
 export const STR = {
   ru: {
+    drawsOn: 'Рисует на слое', resetTools: 'Сбросить настройки инструментов', resetToolsTitle: 'Вернуть размеры, цвета и режимы инструментов к исходным. Карта не удаляется.', resetDone: 'Настройки инструментов сброшены. Карта не тронута.',
+    layerLocked: 'Слой «%s» заблокирован (🔒) — снимите замок в панели «Слои».', layerHidden: 'Слой «%s» скрыт (👁) — включите его видимость в панели «Слои».',
+    wLayerOpacity: 'Непрозрачность слоя «%s» равна 0 — ничего не видно. Поднимите ползунок «Непрозрачность слоя».', wCovered: 'Слой «%s» выше залит цветом и закрывает сушу.',
+    wEraseMode: 'Включён режим «Стереть»: кисть стирает сушу, а не рисует её. Выберите «Добавить».', wInvisibleLand: 'Заливка суши и берег = 0 — суша невидима. Увеличьте «Заливка» или «Берег».', wSameColor: 'Цвет суши почти совпадает с бумагой — суша почти не видна.',
+    wTinyBrush: 'Кисть суши очень маленькая при этом масштабе — увеличьте «Размер» или приблизьте.', wOffCanvas: 'Штрих лёг за пределами холста.', wLassoShort: 'Лассо слишком короткое — обведите область.',
+    updateAvail: 'Доступно обновление приложения', updateReload: 'Обновить',
     appName: 'Мастерская фэнтези-карт', new: 'Новая', open: 'Открыть', save: 'Сохранить', saveAs: 'Сохранить как…', export: 'Экспорт', undo: 'Отменить', redo: 'Повторить',
     install: 'Установить', theme: 'Стиль', ink: 'Гравюра (чернила)', pastel: 'Пастельная акварель', paper: 'Бумага', canvas: 'Холст', fit: 'Вписать', zoom: 'Масштаб',
     tools: 'Инструменты', stamps: 'Штампы', layers: 'Слои', props: 'Свойства', noSel: 'Ничего не выбрано. Выберите объект инструментом «Выделение».',
@@ -26,6 +32,12 @@ export const STR = {
     customEmpty: 'Загрузите свои PNG или SVG — они сохранятся в проекте.', fonts: 'Шрифты', storage: 'Проект хранится в браузере и в файле .fmap.json',
   },
   en: {
+    drawsOn: 'Draws on layer', resetTools: 'Reset tool settings', resetToolsTitle: 'Restore brush sizes, colours and tool modes to defaults. The map is not deleted.', resetDone: 'Tool settings reset. The map was not changed.',
+    layerLocked: 'Layer "%s" is locked (🔒) — unlock it in the Layers panel.', layerHidden: 'Layer "%s" is hidden (👁) — turn on its visibility in the Layers panel.',
+    wLayerOpacity: 'Opacity of layer "%s" is 0 — nothing is visible. Raise the "Layer opacity" slider.', wCovered: 'Layer "%s" above is filled with colour and covers the land.',
+    wEraseMode: '"Erase" mode is on: the brush erases land instead of drawing it. Choose "Add".', wInvisibleLand: 'Land fill and coast are 0 — land is invisible. Increase "Fill" or "Coast".', wSameColor: 'The land colour is almost the same as the paper — land is barely visible.',
+    wTinyBrush: 'The land brush is very small at this zoom — increase "Size" or zoom in.', wOffCanvas: 'The stroke landed outside the canvas.', wLassoShort: 'The lasso is too short — draw around an area.',
+    updateAvail: 'An app update is available', updateReload: 'Update',
     appName: 'Fantasy Map Studio', new: 'New', open: 'Open', save: 'Save', saveAs: 'Save as…', export: 'Export', undo: 'Undo', redo: 'Redo',
     install: 'Install', theme: 'Style', ink: 'Engraved ink', pastel: 'Pastel watercolour', paper: 'Paper', canvas: 'Canvas', fit: 'Fit', zoom: 'Zoom',
     tools: 'Tools', stamps: 'Stamps', layers: 'Layers', props: 'Properties', noSel: 'Nothing selected. Pick an object with the Select tool.',
