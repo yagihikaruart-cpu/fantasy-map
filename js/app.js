@@ -1,6 +1,6 @@
 import { uid, clamp, makeCanvas, r1, downloadBlob, readFileAs, mulberry32 } from './utils.js';
 import { STAMPS, STAMP_MAP, CATEGORIES, stampThumb, PALETTES } from './stamps.js';
-import { renderPaper, PAPERS, PAPER_KEYS, paperBaseColor } from './paper.js';
+import { renderPaper, PAPERS, PAPER_KEYS, PAPER_CHOICES, paperBaseColor } from './paper.js';
 import { renderLayerContents, renderDocument, drawStroke, drawStamp, itemBox, imageCache, LAND_DEFAULTS, pathRiver } from './render.js';
 import { t, setLang, getLang, applyI18n, stampName } from './i18n.js';
 import * as store from './store.js';
@@ -910,22 +910,33 @@ function resizeCanvas(w, h) {
   doc.width = w; doc.height = h; caches.clear(); paperCache = null; fitView(); updateStatusSize(); buildOptbar();
 }
 // paper
+function paperSwatch(k) {
+  const c = makeCanvas(220, 120); renderPaper(c.getContext('2d'), 220, 120, { type: k, seed: doc.paper.seed }, 700);
+  if (PAPERS[k].none) { const x = c.getContext('2d'); for (let i = 0; i < 22; i++) for (let j = 0; j < 12; j++) { x.fillStyle = (i + j) % 2 ? '#ccc' : '#fff'; x.fillRect(i * 10, j * 10, 10, 10); } }
+  return c;
+}
+function refreshPaperPreview() {
+  const host = $('#paperPreview'); if (!host) return;
+  host.innerHTML = '';
+  const scale = 420 / Math.max(doc.width, doc.height);
+  const previewDoc = { ...doc, paper: { ...doc.paper }, scale: { ...(doc.scale || {}), showBar: false } };
+  host.appendChild(renderDocument(previewDoc, scale, { hidePins: true }));
+}
 function openPaperDlg() {
   const g = $('#paperGrid'); g.innerHTML = '';
-  for (const k of PAPER_KEYS) {
+  for (const k of PAPER_CHOICES) {
     const d = document.createElement('div'); d.className = 'pp'; d.classList.toggle('on', doc.paper.type === k);
-    const c = makeCanvas(180, 96); renderPaper(c.getContext('2d'), 180, 96, { type: k, seed: doc.paper.seed }, 600);
-    if (PAPERS[k].none) { const x = c.getContext('2d'); for (let i = 0; i < 18; i++) for (let j = 0; j < 10; j++) { x.fillStyle = (i + j) % 2 ? '#ccc' : '#fff'; x.fillRect(i * 10, j * 10, 10, 10); } }
-    d.append(c, document.createTextNode(t('paper_' + k)));
-    d.onclick = () => { doc.paper.type = k; doc.paper.color = null; openPaperDlg(); requestDraw(); };
+    d.append(paperSwatch(k), document.createTextNode(t('paper_' + k)));
+    d.onclick = () => { doc.paper.type = k; doc.paper.color = null; paperCache = null; openPaperDlg(); requestDraw(); };
     g.appendChild(d);
   }
   $('#ppColor').value = paperBaseColor(doc.paper);
+  refreshPaperPreview();
   if (!$('#dlgPaper').open) $('#dlgPaper').showModal();
 }
-$('#ppColor').oninput = () => { doc.paper.color = $('#ppColor').value; requestDraw(); };
-$('#ppColorReset').onclick = () => { doc.paper.color = null; openPaperDlg(); requestDraw(); };
-$('#ppReseed').onclick = () => { doc.paper.seed = Math.floor(Math.random() * 1e6); openPaperDlg(); requestDraw(); };
+$('#ppColor').oninput = () => { doc.paper.color = $('#ppColor').value; paperCache = null; requestDraw(); refreshPaperPreview(); };
+$('#ppColorReset').onclick = () => { doc.paper.color = null; paperCache = null; openPaperDlg(); requestDraw(); };
+$('#ppReseed').onclick = () => { doc.paper.seed = Math.floor(Math.random() * 1e6); paperCache = null; openPaperDlg(); requestDraw(); };
 $('#ppOk').onclick = () => { $('#dlgPaper').close(); pushHistory(); };
 // export
 function fillPrintSelect() {
@@ -1088,7 +1099,17 @@ function buildMapPop() {
     const b = document.createElement('button'); b.textContent = t(key); b.classList.toggle('on', mapTab === id); b.onclick = () => { mapTab = id; buildMapPop(); }; tabs.appendChild(b);
   }
   box.appendChild(tabs);
-  if (mapTab === 'scale') buildScaleTab(box); else buildPathTab(box);
+  if (mapTab === 'scale') { buildScaleTab(box); buildPaperChoices(box); } else buildPathTab(box);
+}
+function buildPaperChoices(box) {
+  const h = document.createElement('p'); h.className = 'hintline'; h.textContent = t('paperPick'); box.appendChild(h);
+  const grid = document.createElement('div'); grid.className = 'paperPick';
+  for (const k of PAPER_CHOICES) {
+    const b = document.createElement('button'); b.textContent = t('paper_' + k); b.classList.toggle('on', doc.paper.type === k);
+    b.onclick = () => { doc.paper.type = k; doc.paper.color = null; paperCache = null; requestDraw(); pushHistory(); buildMapPop(); };
+    grid.appendChild(b);
+  }
+  box.appendChild(grid);
 }
 function buildScaleTab(box) {
   const sc = doc.scale;
