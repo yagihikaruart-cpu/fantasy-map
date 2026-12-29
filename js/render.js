@@ -2,13 +2,12 @@
 import { makeCanvas, smoothPath, polyPath, roughen, mulberry32 } from './utils.js';
 import { drawStampShape, STAMP_MAP } from './stamps.js';
 import { renderPaper } from './paper.js';
+import { STYLES, landOf, styleOf } from './styles.js';
+import { drawPathItem, riverCarveItems, findCrossings, pathBounds } from './paths.js';
 
 export const imageCache = new Map(); // custom stamp id -> HTMLImageElement
 
-export const LAND_DEFAULTS = {
-  ink:    { color: '#f4e7c6', alpha: 0.55, coastColor: '#2b1d12', coastWidth: 3, rings: 4, ringGap: 11, ringWidth: 1.3, ringColor: '#2b1d12', ringAlpha: 0.7, ringFade: 0.8, glow: false, glowColor: '#cfdccf', glowSize: 30, shade: false, shadeColor: '#c9b27f', shadeSize: 18 },
-  pastel: { color: '#e3ebd0', alpha: 0.95, coastColor: '#5c4b3d', coastWidth: 2.4, rings: 4, ringGap: 12, ringWidth: 1.6, ringColor: '#6fa6ad', ringAlpha: 0.75, ringFade: 0.75, glow: true, glowColor: '#bfe1dd', glowSize: 46, shade: true, shadeColor: '#b9cc98', shadeSize: 22 }
-};
+export const LAND_DEFAULTS = Object.fromEntries(Object.keys(STYLES).map(k => [k, landOf(k)]));
 
 function tint(src, color, alpha = 1) {
   const c = makeCanvas(src.width, src.height); const g = c.getContext('2d');
@@ -215,11 +214,68 @@ export function drawText(ctx, it) {
 }
 
 // ----- stamps -----
-export function drawStamp(ctx, it, style) {
+export function drawStamp(ctx, it, style, doc) {
   ctx.save(); ctx.translate(it.x, it.y); ctx.rotate((it.rot || 0) * Math.PI / 180); ctx.scale(it.flipX ? -1 : 1, it.flipY ? -1 : 1);
   ctx.globalAlpha *= it.opacity ?? 1;
-  if (it.custom) { const img = imageCache.get(it.custom); if (img && img.complete) ctx.drawImage(img, -it.w / 2, -it.h / 2, it.w, it.h); }
-  else drawStampShape(ctx, it.key, it.w, it.h, style, it.seed, it.ink);
+  const override = !it.custom && it.key && doc && doc.assets && doc.assets.overrides && doc.assets.overrides[it.key];
+  if (it.custom || override) {
+    const img = imageCache.get(it.custom || override);
+    if (img && img.complete) ctx.drawImage(img, -it.w / 2, -it.h / 2, it.w, it.h);
+  } else drawStampShape(ctx, it.key, it.w, it.h, style, it.seed, it.ink);
+  ctx.restore();
+}
+
+function drawBridge(ctx, hit, style) {
+  const S = styleOf(style);
+  const w = Math.max(16, hit.width * 1.6), h = Math.max(7, hit.width * 0.55);
+  ctx.save(); ctx.translate(hit.x, hit.y); ctx.rotate(hit.ang);
+  ctx.fillStyle = S.palette.wall; ctx.strokeStyle = S.palette.ink; ctx.lineWidth = 1.1;
+  ctx.beginPath(); ctx.rect(-w / 2, -h / 2, w, h); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-w / 2, 0); ctx.lineTo(w / 2, 0); ctx.stroke();
+  ctx.restore();
+}
+
+function drawRegion(ctx, it, style) {
+  const look = styleOf(style).region;
+  const nodes = it.nodes || [];
+  if (nodes.length < 3) return;
+  ctx.save();
+  ctx.beginPath();
+  nodes.forEach((n, i) => i ? ctx.lineTo(n.x, n.y) : ctx.moveTo(n.x, n.y));
+  ctx.closePath();
+  ctx.fillStyle = it.color || look.fill;
+  ctx.globalAlpha = it.opacity ?? 1;
+  ctx.fill();
+  ctx.strokeStyle = look.stroke; ctx.lineWidth = 2; ctx.stroke();
+  if (it.name) {
+    let x = 0, y = 0; nodes.forEach(n => { x += n.x; y += n.y; });
+    x /= nodes.length; y /= nodes.length;
+    const lab = styleOf(style).label;
+    ctx.font = `600 ${it.labelSize || 28}px "${lab.font}", serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.lineWidth = 4; ctx.strokeStyle = lab.halo; ctx.strokeText(it.name, x, y);
+    ctx.fillStyle = lab.color; ctx.fillText(it.name, x, y);
+  }
+  ctx.restore();
+}
+
+function clipCanvasToLand(canvas, doc, W, H, s) {
+  const landLayer = doc.layers.find(l => l.role === 'land');
+  if (!landLayer) return;
+  const landItems = landLayer.items.filter(i => i.type === 'land').concat(riverCarveItems(doc));
+  const mask = buildLandMask(landItems, W, H, s);
+  const g = canvas.getContext('2d');
+  g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'destination-in'; g.drawImage(mask, 0, 0); g.restore();
+}
+
+function drawTerrain(ctx, it, style) {
+  const S = styleOf(style);
+  ctx.save();
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.strokeStyle = it.color || S.palette.tShade || S.palette.tFill;
+  ctx.globalAlpha = (it.opacity ?? 0.55);
+  ctx.lineWidth = it.size || 40;
+  ctx.beginPath(); smoothPath(ctx, it.pts || []); ctx.stroke();
   ctx.restore();
 }
 
@@ -228,50 +284,167 @@ let measureCtx = null;
 export function itemBox(it) {
   if (it.type === 'stamp') return { cx: it.x, cy: it.y, w: it.w, h: it.h, rot: it.rot || 0 };
   if (it.type === 'text') { measureCtx = measureCtx || makeCanvas(4, 4).getContext('2d'); const m = measureText(measureCtx, it); return { cx: it.x, cy: it.y + (it.curve > 0 ? m.h * 0.15 : it.curve < 0 ? -m.h * 0.15 : 0), w: m.w + it.size * 0.3, h: m.h, rot: it.rot || 0 }; }
+  if (it.type === 'path') return pathBounds(it);
+  if (it.type === 'region' && it.nodes && it.nodes.length) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const n of it.nodes) { x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y); x1 = Math.max(x1, n.x); y1 = Math.max(y1, n.y); }
+    return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0 + 12, h: y1 - y0 + 12, rot: 0 };
+  }
+  if (it.type === 'pin') return { cx: it.x, cy: it.y, w: 28, h: 36, rot: 0 };
   return null;
 }
 
 // Render all items of one layer into a canvas of W x H pixels at scale s.
+function riverSig(doc) {
+  const bits = [];
+  for (const l of doc.layers) for (const it of l.items) if (it.type === 'path' && (it.kind === 'river' || (it.kind === 'stream' && it.carve))) bits.push(it.id + ':' + JSON.stringify(it.nodes) + ':' + it.width + ':' + it.carve);
+  return bits.join('|');
+}
+
 export function renderLayerContents(layer, doc, W, H, s, landCache) {
+  const style = doc._renderStyle || doc.style;
   const c = makeCanvas(W, H); const ctx = c.getContext('2d');
   let tmp = null; const tmpProvider = () => (tmp = tmp || makeCanvas(W, H));
   const landItems = layer.items.filter(i => i.type === 'land');
+  const carved = layer.role === 'land' ? riverCarveItems(doc) : [];
   let landDone = false;
+  let landMask = null;
   for (const it of layer.items) {
     if (it._hidden) continue;
+    if (it.type === 'pin' && doc.pinsHidden) continue;
     if (it.type === 'land') {
       if (landDone) continue; landDone = true;
-      const L = layer.land || LAND_DEFAULTS[doc.style] || LAND_DEFAULTS.ink;
+      const L = layer.land || LAND_DEFAULTS[style] || LAND_DEFAULTS.ink;
       let img;
-      const sig = JSON.stringify(L) + '|' + landItems.map(i => i.id).join(',') + '|' + W;
-      const hasRiver = landItems.some(i => i.shape === 'river');
-      if (landCache && landCache.sig === sig) img = landCache.img;
-      else { img = renderLand(buildLandMask(landItems, W, H, s), L, s, hasRiver ? buildLandMask(landItems.filter(i => i.shape !== 'river'), W, H, s) : null); if (landCache) { landCache.sig = sig; landCache.img = img; } }
+      const allLand = landItems.concat(carved);
+      const sig = JSON.stringify(L) + '|' + landItems.map(i => i.id).join(',') + '|' + riverSig(doc) + '|' + W + '|' + style;
+      const hasRiver = carved.length > 0 || landItems.some(i => i.shape === 'river');
+      if (landCache && landCache.sig === sig) { img = landCache.img; landMask = landCache.mask; }
+      else {
+        landMask = buildLandMask(allLand, W, H, s);
+        const base = hasRiver ? buildLandMask(landItems.filter(i => i.shape !== 'river'), W, H, s) : null;
+        img = renderLand(landMask, L, s, base);
+        if (styleOf(style).seaHatch) paintSeaHatch(img, landMask, styleOf(style).land.coastColor || '#3a332c');
+        if (landCache) { landCache.sig = sig; landCache.img = img; landCache.mask = landMask; }
+      }
       ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(img, 0, 0); ctx.restore();
       continue;
     }
     ctx.save(); ctx.setTransform(s, 0, 0, s, 0, 0);
     if (it.type === 'fill') { ctx.globalAlpha = it.opacity ?? 1; ctx.fillStyle = it.color; ctx.fillRect(0, 0, doc.width, doc.height); }
     else if (it.type === 'stroke') { ctx.restore(); drawStroke(ctx, it, s, tmpProvider); continue; }
-    else if (it.type === 'stamp') drawStamp(ctx, it, doc.style);
+    else if (it.type === 'stamp') drawStamp(ctx, it, style, doc);
     else if (it.type === 'text') drawText(ctx, it);
+    else if (it.type === 'path') drawPathItem(ctx, it, style, Math.min(doc.width, doc.height) / 1100);
+    else if (it.type === 'region') {
+      if (it.clipToCoast) {
+        const rc = makeCanvas(W, H); const rg = rc.getContext('2d');
+        rg.setTransform(s, 0, 0, s, 0, 0); drawRegion(rg, it, style);
+        clipCanvasToLand(rc, doc, W, H, s);
+        ctx.restore(); ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(rc, 0, 0); ctx.restore(); continue;
+      }
+      drawRegion(ctx, it, style);
+    }
+    else if (it.type === 'terrain') drawTerrain(ctx, it, style);
+    else if (it.type === 'pin') drawPin(ctx, it, style);
+    ctx.restore();
+  }
+  // A land layer with no land strokes still needs to show carved rivers.
+  if (!landDone && carved.length && layer.role === 'land') {
+    const L = layer.land || LAND_DEFAULTS[style] || LAND_DEFAULTS.ink;
+    const mask = buildLandMask(carved, W, H, s);
+    const img = renderLand(mask, L, s, null);
+    ctx.drawImage(img, 0, 0);
+  }
+  if (layer.role === 'paths' || layer.role === 'objects') {
+    // bridges are drawn once, on the paths layer
+  }
+  if (layer.role === 'paths') {
+    ctx.save(); ctx.setTransform(s, 0, 0, s, 0, 0);
+    for (const hit of findCrossings(doc)) drawBridge(ctx, hit, style);
     ctx.restore();
   }
   return c;
 }
 
+function paintSeaHatch(img, mask, color) {
+  const g = img.getContext('2d');
+  const W = img.width, H = img.height;
+  g.save();
+  g.globalCompositeOperation = 'destination-over';
+  // hatch only where there is no land: draw lines, then punch land out of a copy
+  const hatch = makeCanvas(W, H); const h = hatch.getContext('2d');
+  h.strokeStyle = color; h.globalAlpha = 0.35; h.lineWidth = 1;
+  h.beginPath();
+  for (let y = 4; y < H; y += 7) { h.moveTo(0, y); h.lineTo(W, y); }
+  h.stroke();
+  h.globalCompositeOperation = 'destination-out'; h.drawImage(mask, 0, 0);
+  g.drawImage(hatch, 0, 0);
+  g.restore();
+}
+
+function drawPin(ctx, it, style) {
+  const lab = styleOf(style).label;
+  ctx.save(); ctx.translate(it.x, it.y);
+  ctx.fillStyle = '#a33b32'; ctx.strokeStyle = lab.color; ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(-9, -16, 0, -26); ctx.quadraticCurveTo(9, -16, 0, 0); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(0, -17, 3.2, 0, Math.PI * 2); ctx.fill();
+  if (it.name) { ctx.font = `600 16px "${lab.font}", serif`; ctx.fillStyle = lab.color; ctx.textAlign = 'center'; ctx.fillText(it.name, 0, 16); }
+  ctx.restore();
+}
+
 // Full composite (export)
-export function renderDocument(doc, scale, { transparent = false, background = null } = {}) {
+export function renderDocument(doc, scale, { transparent = false, background = null, style = null, hidePins = false, scaleBar = false } = {}) {
+  const view = style || hidePins ? { ...doc, style: style || doc.style, _renderStyle: style || doc.style, pinsHidden: hidePins || doc.pinsHidden } : doc;
   const W = Math.round(doc.width * scale), H = Math.round(doc.height * scale);
   const out = makeCanvas(W, H); const ctx = out.getContext('2d');
   if (background) { ctx.fillStyle = background; ctx.fillRect(0, 0, W, H); }
-  if (!transparent) renderPaper(ctx, W, H, doc.paper, doc.width);
+  const paper = style ? { ...doc.paper, type: styleOf(style).paper || doc.paper.type, color: null } : doc.paper;
+  if (!transparent) renderPaper(ctx, W, H, paper, doc.width);
+  if (styleOf(view.style).seaWash && !transparent) { ctx.fillStyle = styleOf(view.style).seaWash; ctx.globalAlpha = 0.55; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1; }
+  if (styleOf(view.style).stars && !transparent) paintStars(ctx, W, H, doc.paper.seed || 1);
   for (const layer of doc.layers) {
     if (!layer.visible) continue;
-    const lc = renderLayerContents(layer, doc, W, H, scale, null);
+    const lc = renderLayerContents(layer, view, W, H, scale, null);
     ctx.globalAlpha = layer.opacity ?? 1; ctx.globalCompositeOperation = layer.blend || 'source-over';
     ctx.drawImage(lc, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
   }
+  if (scaleBar || (doc.scale && doc.scale.showBar)) drawScaleBar(ctx, doc, scale, view.style);
   return out;
+}
+
+function paintStars(ctx, W, H, seed) {
+  const rng = mulberry32(seed || 3);
+  ctx.save(); ctx.fillStyle = '#f4efe0';
+  for (let i = 0; i < 80; i++) {
+    const x = rng() * W, y = rng() * H, r = 0.6 + rng() * 1.4;
+    ctx.globalAlpha = 0.35 + rng() * 0.5;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawScaleBar(ctx, doc, scale, style) {
+  const sc = doc.scale; if (!sc || !sc.showBar) return;
+  const kmPerPx = sc.kmPerPx || (sc.widthKm ? sc.widthKm / doc.width : null);
+  if (!kmPerPx) return;
+  const unit = sc.unit || 'km';
+  const toKm = unit === 'mi' ? 1.609344 : unit === 'league' ? 4.828032 : 1;
+  // choose a round length
+  const targetPx = 140 * scale;
+  let km = targetPx * kmPerPx;
+  const nice = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000];
+  let shown = nice[0];
+  for (const n of nice) if (n <= km * 1.4) shown = n;
+  const px = (shown * toKm) / kmPerPx * scale;
+  const x = 36 * scale, y = doc.height * scale - 36 * scale;
+  const lab = styleOf(style).label;
+  ctx.save();
+  ctx.strokeStyle = lab.color; ctx.fillStyle = lab.color; ctx.lineWidth = Math.max(1, 1.4 * scale);
+  ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + px, y); ctx.moveTo(x, y - 6 * scale); ctx.lineTo(x, y + 6 * scale); ctx.moveTo(x + px, y - 6 * scale); ctx.lineTo(x + px, y + 6 * scale); ctx.stroke();
+  ctx.font = `${Math.max(10, 14 * scale)}px "${lab.font}", serif`;
+  const suffix = unit === 'mi' ? 'mi' : unit === 'league' ? 'league' : unit === 'u' ? '' : 'km';
+  ctx.fillText(shown + (suffix ? ' ' + suffix : ''), x, y - 10 * scale);
+  ctx.restore();
 }
 export { STAMP_MAP };

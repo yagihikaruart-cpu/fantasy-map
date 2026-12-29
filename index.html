@@ -27,11 +27,10 @@
     <button id="btnRedo" data-i18n-title="redo" title="">↷</button>
   </div>
   <div class="group">
-    <label><span data-i18n="theme"></span>
-      <select id="selStyle"><option value="ink" data-i18n="ink"></option><option value="pastel" data-i18n="pastel"></option></select>
-    </label>
+    <button id="btnStyle" data-i18n="theme"></button>
     <button id="btnPaper" data-i18n="paper"></button>
     <button id="btnCanvas" data-i18n="canvas"></button>
+    <button id="btnMapSettings" data-i18n="mapSettings"></button>
   </div>
   <div class="spacer"></div>
   <div class="group">
@@ -42,7 +41,6 @@
   </div>
 </header>
 <div id="main">
-  <nav id="toolbar"></nav>
   <section id="center">
     <div id="optbar"></div>
     <div id="stage"><canvas id="view"></canvas></div>
@@ -72,7 +70,11 @@
       <ul id="layerList"></ul>
     </div>
   </aside>
+  <nav id="toolbar" aria-label="tools"></nav>
 </div>
+<div id="stylePop" hidden></div>
+<div id="mapPop" hidden></div>
+<div id="toolPop" hidden></div>
 
 <input type="file" id="fileOpen" accept=".json,.fmap,application/json" hidden>
 <input type="file" id="fileStamp" accept="image/png,image/svg+xml,image/webp,image/jpeg" multiple hidden>
@@ -80,7 +82,11 @@
 
 <dialog id="dlgExport">
   <h2 data-i18n="export"></h2>
-  <div class="row"><span data-i18n="format"></span><select id="exFormat"><option value="png">PNG</option><option value="jpg">JPG</option></select></div>
+  <div class="row"><span data-i18n="format"></span><select id="exFormat"><option value="png">PNG</option><option value="jpg">JPG</option><option value="pdf">PDF</option></select></div>
+  <div class="row"><span data-i18n="printSize"></span><select id="exPrint"></select></div>
+  <div class="row"><span data-i18n="dpi"></span><select id="exDpi"><option value="0">—</option><option value="300">300</option><option value="600">600</option></select></div>
+  <div class="row"><span data-i18n="bleed"></span><input id="exBleed" type="number" min="0" max="20" step="0.5" value="0"> <span data-i18n="mm"></span></div>
+  <label class="row"><input type="checkbox" id="exHidePins" checked> <span data-i18n="hidePins"></span></label>
   <div class="row"><span data-i18n="scale"></span><select id="exScale"><option value="0.25">25%</option><option value="0.5">50%</option><option value="1" selected>100%</option><option value="1.5">150%</option><option value="2">200%</option></select></div>
   <div class="row" id="exQRow"><span data-i18n="quality"></span><input type="range" id="exQuality" min="0.5" max="1" step="0.01" value="0.92"><b id="exQVal">92</b></div>
   <label class="row" id="exTRow"><input type="checkbox" id="exTransparent"> <span data-i18n="transparent"></span></label>
@@ -93,7 +99,7 @@
   <div class="row"><span data-i18n="docTitle"></span><input id="cvName" type="text"></div>
   <div class="row"><span data-i18n="preset"></span><select id="cvPreset"></select></div>
   <div class="row"><span data-i18n="width"></span><input id="cvW" type="number" min="200" max="12000"><span data-i18n="height"></span><input id="cvH" type="number" min="200" max="12000"></div>
-  <div class="row" id="cvStyleRow"><span data-i18n="theme"></span><select id="cvStyle"><option value="ink" data-i18n="ink"></option><option value="pastel" data-i18n="pastel"></option></select></div>
+  <div class="row" id="cvStyleRow"><span data-i18n="theme"></span><select id="cvStyle"></select></div>
   <p class="note" id="cvNote" data-i18n="anchorNote"></p>
   <div class="row end"><button id="cvCancel" data-i18n="cancel"></button><button id="cvOk" class="accent" data-i18n="ok"></button></div>
 </dialog>

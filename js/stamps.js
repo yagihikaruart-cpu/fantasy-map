@@ -1,25 +1,11 @@
 // Procedural, original vector stamps. Every shape is drawn by code (no images).
 import { mulberry32, smoothPath, polyPath, lerp } from './utils.js';
+import { STYLES, paletteOf } from './styles.js';
 
-export const PALETTES = {
-  ink: {
-    hatch: true, ink: '#2b1d12', dark: '#2b1d12', paperLight: '#f4e8cc', mFill: '#f2e5c5', mShade: '#d6c39a',
-    hFill: '#f0e2c0', hShade: '#d6c39a', tFill: '#eadcb5', tShade: '#cdb88c', roof: '#5a3320', wall: '#f5eacf',
-    water: '#2b1d12', waterFill: '#e1dcc2', leaf: '#ecdfbb', ribbon: '#f4e8ca', accent: '#7c2a1a', gold: '#b8924a', snow: '#fbf5e6',
-    lw: 1
-  },
-  pastel: {
-    hatch: false, ink: '#5c4b3d', dark: '#5c4b3d', paperLight: '#fbf6e9', mFill: '#ebe0c6', mShade: '#bfd0bb',
-    hFill: '#d9e5c7', hShade: '#b6cba6', tFill: '#abcb9f', tShade: '#7fa687', roof: '#dc9c8c', wall: '#f7f0e1',
-    water: '#6fa6ad', waterFill: '#c4e3e0', leaf: '#afcfa5', ribbon: '#f5eddb', accent: '#c97d6e', gold: '#cfae6c', snow: '#ffffff',
-    lw: 0.85
-  }
-};
+export const PALETTES = Object.fromEntries(Object.entries(STYLES).map(([k, s]) => [k, s.palette]));
 
 export function palette(style, inkOverride) {
-  const P = { ...(PALETTES[style] || PALETTES.ink) };
-  if (inkOverride) { P.ink = inkOverride; P.dark = inkOverride; }
-  return P;
+  return paletteOf(style, inkOverride);
 }
 
 // ---------- helpers ----------
@@ -825,13 +811,132 @@ add('frame-graticule', 'frames', 0, 0, null, { frame: frameGraticule });
 add('frame-ornate', 'frames', 0, 0, null, { frame: frameOrnate });
 add('frame-elven', 'frames', 0, 0, null, { frame: frameElven });
 
+// ---------- starter set Hikaru can later replace with her own PNG/SVG ----------
+function tuft(ctx, P, x, y, h) {
+  pen(ctx, P, 0.8); ctx.beginPath();
+  ctx.moveTo(x, y); ctx.quadraticCurveTo(x - h * 0.2, y - h * 0.6, x - h * 0.15, y - h);
+  ctx.moveTo(x, y); ctx.quadraticCurveTo(x + h * 0.15, y - h * 0.55, x + h * 0.05, y - h * 0.9);
+  ctx.stroke();
+}
+function biomePatch(ctx, P, rng, kind, W, H) {
+  const n = kind === 'desert' || kind === 'snow' ? 7 : 11;
+  for (let i = 0; i < n; i++) {
+    const x = (rng() - 0.5) * W * 0.8, y = (rng() - 0.5) * H * 0.7;
+    if (kind === 'forest' || kind === 'taiga') decid(ctx, P, rng, x, y + 8, 16 + rng() * 8);
+    else if (kind === 'pine') conifer(ctx, P, rng, x, y + 10, 18 + rng() * 8);
+    else if (kind === 'steppe' || kind === 'heath' || kind === 'meadow' || kind === 'savanna') tuft(ctx, P, x, y + 6, 8 + rng() * 5);
+    else if (kind === 'desert' || kind === 'dunes') { pen(ctx, P, 0.8); ctx.beginPath(); ctx.moveTo(x - 8, y); ctx.quadraticCurveTo(x, y - 5, x + 8, y); ctx.stroke(); }
+    else if (kind === 'swamp' || kind === 'marsh') { tuft(ctx, P, x, y + 4, 10); fillP(ctx, P.waterFill, () => circle(ctx, x + 3, y + 5, 2.2)); }
+    else if (kind === 'snow' || kind === 'tundra') { pen(ctx, P, 0.7); ctx.beginPath(); ctx.moveTo(x - 3, y); ctx.lineTo(x + 3, y); ctx.moveTo(x, y - 3); ctx.lineTo(x, y + 3); ctx.stroke(); }
+    else if (kind === 'fields' || kind === 'orchard') { pen(ctx, P, 0.7); ctx.strokeRect(x - 5, y - 3, 10, 6); }
+    else if (kind === 'jungle') decid(ctx, P, rng, x, y + 8, 18);
+    else if (kind === 'lava') { fillP(ctx, P.accent, () => circle(ctx, x, y, 2.4)); }
+    else tuft(ctx, P, x, y, 8);
+  }
+}
+const BIOMES = [
+  ['biome-forest', 'forest'], ['biome-pine', 'pine'], ['biome-taiga', 'taiga'], ['biome-steppe', 'steppe'],
+  ['biome-savanna', 'savanna'], ['biome-desert', 'desert'], ['biome-dunes', 'dunes'], ['biome-swamp', 'swamp'],
+  ['biome-marsh', 'marsh'], ['biome-snow', 'snow'], ['biome-tundra', 'tundra'], ['biome-fields', 'fields'],
+  ['biome-orchard', 'orchard'], ['biome-heath', 'heath'], ['biome-meadow', 'meadow'], ['biome-jungle', 'jungle'],
+  ['biome-lava', 'lava'], ['biome-scrub', 'heath']
+];
+for (const [key, kind] of BIOMES) add(key, 'terrain', 120, 80, (c, P, r, W, H) => biomePatch(c, P, r, kind, W, H), { scatterable: true, biome: kind });
+
+add('relief-valley', 'relief', 120, 50, (c, P) => {
+  pen(c, P, 1.2); c.beginPath(); c.moveTo(-50, -8); c.quadraticCurveTo(-10, 16, 0, 10); c.quadraticCurveTo(16, 4, 50, -6); c.stroke();
+  c.beginPath(); c.moveTo(-46, 6); c.quadraticCurveTo(0, 22, 46, 8); c.stroke();
+});
+add('relief-cliff', 'relief', 110, 46, (c, P, r) => {
+  pen(c, P, 1.3); c.beginPath(); c.moveTo(-48, 8); 
+  for (let x = -48; x <= 48; x += 8) c.lineTo(x, 8 - (r() * 10));
+  c.stroke();
+  pen(c, P, 0.7); c.beginPath(); for (let x = -40; x < 44; x += 7) { c.moveTo(x, 6); c.lineTo(x + 2, 16); } c.stroke();
+});
+add('relief-dunes', 'relief', 120, 40, (c, P) => {
+  pen(c, P, 1); for (const y of [-6, 4, 12]) { c.beginPath(); c.moveTo(-50, y); c.quadraticCurveTo(-16, y - 8, 10, y); c.quadraticCurveTo(32, y + 6, 52, y - 2); c.stroke(); }
+});
+add('relief-plateau', 'relief', 110, 50, (c, P) => {
+  const path = () => { c.moveTo(-40, 16); c.lineTo(-28, -8); c.lineTo(30, -10); c.lineTo(42, 16); };
+  fillP(c, P.mFill, () => { path(); c.closePath(); }); strokeP(c, P, 1.3, path);
+});
+
+function markIcon(ctx, P, kind) {
+  pen(ctx, P, 1.3);
+  if (kind === 'capital') { fillP(ctx, P.wall, () => circle(ctx, 0, 0, 11)); strokeP(ctx, P, 1.4, () => circle(ctx, 0, 0, 11)); fillP(ctx, P.ink, () => circle(ctx, 0, 0, 4)); }
+  else if (kind === 'city') { fillP(ctx, P.wall, () => circle(ctx, 0, 0, 8)); strokeP(ctx, P, 1.3, () => circle(ctx, 0, 0, 8)); }
+  else if (kind === 'town') { strokeP(ctx, P, 1.3, () => circle(ctx, 0, 0, 6.5)); fillP(ctx, P.ink, () => circle(ctx, 0, 0, 2.2)); }
+  else if (kind === 'village') { fillP(ctx, P.ink, () => circle(ctx, 0, 0, 3.2)); }
+  else if (kind === 'fortress') { ctx.strokeRect(-10, -8, 20, 16); ctx.beginPath(); ctx.moveTo(-10, -8); ctx.lineTo(-10, -13); ctx.lineTo(-5, -13); ctx.lineTo(-5, -8); ctx.moveTo(5, -8); ctx.lineTo(5, -13); ctx.lineTo(10, -13); ctx.lineTo(10, -8); ctx.stroke(); }
+  else if (kind === 'temple') { ctx.beginPath(); ctx.moveTo(-10, 8); ctx.lineTo(0, -10); ctx.lineTo(10, 8); ctx.closePath(); ctx.stroke(); ctx.beginPath(); ctx.moveTo(-6, 8); ctx.lineTo(-6, 0); ctx.moveTo(6, 8); ctx.lineTo(6, 0); ctx.stroke(); }
+  else if (kind === 'port') { ctx.beginPath(); ctx.arc(0, 2, 8, 0.2, Math.PI - 0.2); ctx.stroke(); ctx.beginPath(); ctx.moveTo(0, -8); ctx.lineTo(0, 6); ctx.moveTo(-5, -3); ctx.lineTo(5, -3); ctx.stroke(); }
+  else if (kind === 'mine') { ctx.beginPath(); ctx.moveTo(-8, 8); ctx.lineTo(0, -8); ctx.lineTo(8, 8); ctx.stroke(); ctx.beginPath(); ctx.moveTo(-3, 2); ctx.lineTo(4, -4); ctx.stroke(); }
+  else if (kind === 'landmark') { ctx.beginPath(); ctx.moveTo(0, -12); ctx.lineTo(3, -3); ctx.lineTo(12, -3); ctx.lineTo(5, 3); ctx.lineTo(7, 12); ctx.lineTo(0, 6); ctx.lineTo(-7, 12); ctx.lineTo(-5, 3); ctx.lineTo(-12, -3); ctx.lineTo(-3, -3); ctx.closePath(); ctx.stroke(); }
+  else if (kind === 'dolmen') { ctx.strokeRect(-11, -2, 6, 12); ctx.strokeRect(5, -2, 6, 12); ctx.beginPath(); ctx.moveTo(-13, -2); ctx.lineTo(13, -4); ctx.lineTo(12, -9); ctx.lineTo(-12, -7); ctx.closePath(); ctx.stroke(); }
+  else if (kind === 'megalith') { ctx.beginPath(); ctx.moveTo(-4, 12); ctx.lineTo(-6, -8); ctx.lineTo(0, -14); ctx.lineTo(6, -7); ctx.lineTo(4, 12); ctx.closePath(); ctx.stroke(); }
+}
+for (const [key, kind, w] of [
+  ['place-capital', 'capital', 28], ['place-city', 'city', 22], ['place-town', 'town', 18], ['place-village', 'village', 12],
+  ['place-fortress', 'fortress', 28], ['place-temple', 'temple', 26], ['place-port', 'port', 24], ['place-mine', 'mine', 22],
+  ['place-landmark', 'landmark', 28], ['place-dolmen', 'dolmen', 30], ['place-megalith', 'megalith', 18]
+]) add(key, 'places', w, w, (c, P) => markIcon(c, P, kind));
+
+function frameBand(ctx, P, w, h, draw) {
+  const m = Math.min(w, h) * 0.035;
+  pen(ctx, P, Math.max(1.2, Math.min(w, h) * 0.004));
+  ctx.strokeRect(-w / 2 + m, -h / 2 + m, w - 2 * m, h - 2 * m);
+  draw(m);
+}
+add('frame-double', 'frames', 0, 0, null, { frame: (ctx, P, w, h) => frameBand(ctx, P, w, h, (m) => {
+  const g = m * 0.45; ctx.strokeRect(-w / 2 + m + g, -h / 2 + m + g, w - 2 * (m + g), h - 2 * (m + g));
+}) });
+add('frame-crescents', 'frames', 0, 0, null, { frame: (ctx, P, w, h) => frameBand(ctx, P, w, h, (m) => {
+  const step = Math.max(16, Math.min(w, h) * 0.035); const r = step * 0.28;
+  pen(ctx, P, 1);
+  const edge = (x0, y0, x1, y1, nx, ny) => {
+    const len = Math.hypot(x1 - x0, y1 - y0); const n = Math.max(1, Math.round(len / step));
+    for (let i = 0; i <= n; i++) {
+      const t = i / n; const x = x0 + (x1 - x0) * t, y = y0 + (y1 - y0) * t;
+      ctx.beginPath(); ctx.arc(x + nx * r * 0.2, y + ny * r * 0.2, r, 0.2, Math.PI - 0.2); ctx.stroke();
+    }
+  };
+  const x0 = -w / 2 + m, y0 = -h / 2 + m, x1 = w / 2 - m, y1 = h / 2 - m;
+  edge(x0, y0, x1, y0, 0, 1); edge(x0, y1, x1, y1, 0, -1); edge(x0, y0, x0, y1, 1, 0); edge(x1, y0, x1, y1, -1, 0);
+}) });
+add('frame-chain', 'frames', 0, 0, null, { frame: (ctx, P, w, h) => frameBand(ctx, P, w, h, (m) => {
+  const step = Math.max(14, Math.min(w, h) * 0.03);
+  pen(ctx, P, 1.1);
+  const ring = (x, y) => { ctx.beginPath(); ctx.ellipse(x, y, step * 0.28, step * 0.16, 0, 0, Math.PI * 2); ctx.stroke(); };
+  for (let x = -w / 2 + m; x <= w / 2 - m; x += step) { ring(x, -h / 2 + m); ring(x, h / 2 - m); }
+  for (let y = -h / 2 + m; y <= h / 2 - m; y += step) { ring(-w / 2 + m, y); ring(w / 2 - m, y); }
+}) });
+add('frame-meander', 'frames', 0, 0, null, { frame: (ctx, P, w, h) => frameBand(ctx, P, w, h, (m) => {
+  const step = Math.max(16, Math.min(w, h) * 0.032); const a = step * 0.28;
+  pen(ctx, P, 1.15);
+  const run = (x0, y0, x1, y1, nx, ny) => {
+    const len = Math.hypot(x1 - x0, y1 - y0); const n = Math.max(1, Math.floor(len / step));
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const t = (i + 0.15) / n, u = (i + 0.85) / n;
+      const ax = x0 + (x1 - x0) * t, ay = y0 + (y1 - y0) * t;
+      const bx = x0 + (x1 - x0) * u, by = y0 + (y1 - y0) * u;
+      ctx.moveTo(ax, ay); ctx.lineTo(ax + nx * a, ay + ny * a); ctx.lineTo(bx + nx * a, by + ny * a); ctx.lineTo(bx, by);
+    }
+    ctx.stroke();
+  };
+  const inset = m + a * 0.2;
+  const x0 = -w / 2 + inset, y0 = -h / 2 + inset, x1 = w / 2 - inset, y1 = h / 2 - inset;
+  run(x0, y0, x1, y0, 0, 1); run(x1, y1, x0, y1, 0, -1); run(x0, y1, x0, y0, 1, 0); run(x1, y0, x1, y1, -1, 0);
+}) });
+
 export const STAMPS = S;
 export const STAMP_MAP = Object.fromEntries(S.map(s => [s.key, s]));
-export const CATEGORIES = ['mountains', 'hills', 'forests', 'sea', 'monsters', 'rivers', 'settlements', 'roads', 'ships', 'compass', 'elven', 'cartouches', 'frames', 'custom'];
+export const CATEGORIES = ['mountains', 'hills', 'relief', 'forests', 'terrain', 'sea', 'monsters', 'rivers', 'settlements', 'places', 'roads', 'ships', 'compass', 'elven', 'cartouches', 'frames', 'custom'];
 
 // Draw a stamp item already transformed to its centre. w,h are the item's size in current units.
 export function drawStampShape(ctx, key, w, h, style, seed, ink) {
   const def = STAMP_MAP[key]; if (!def) return;
+  if (!def.frame && !def.draw) return;
   const P = palette(style, ink);
   const rng = mulberry32(seed || 1);
   if (def.frame) { def.frame(ctx, P, w, h, rng); return; }
@@ -846,8 +951,8 @@ export function stampThumb(key, style, size = 56) {
   const ctx = c.getContext('2d'); const def = STAMP_MAP[key];
   ctx.translate(size, size);
   if (def.frame) { def.frame(ctx, palette(style), size * 1.9, size * 1.4, mulberry32(3)); return c; }
-  const k = (size * 1.8) / Math.max(def.w, def.h);
+  const k = (size * 1.8) / Math.max(def.w || 1, def.h || 1);
   ctx.scale(k, k);
-  def.draw(ctx, palette(style), mulberry32(7), def.w, def.h);
+  if (def.draw) def.draw(ctx, palette(style), mulberry32(7), def.w, def.h);
   return c;
 }
