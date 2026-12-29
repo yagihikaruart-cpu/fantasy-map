@@ -6,7 +6,7 @@ export const PAPERS = {
   aged:      { base: '#dcc08b', blot: [120, 82, 36], blotA: 0.30, vign: [80, 50, 20], vignA: 0.55, fibers: 0.14, stains: 0, grain: 0.09 },
   vellum:    { base: '#f2e7cd', blot: [190, 160, 110], blotA: 0.12, vign: [150, 115, 70], vignA: 0.22, fibers: 0.07, stains: 0, grain: 0.05 },
   cotton:    { base: '#f4efe4', blot: [186, 176, 158], blotA: 0.16, vign: [170, 158, 138], vignA: 0.12, fibers: 0.16, stains: 0, grain: 0.11, cotton: true },
-  leather:   { base: '#6e4a2c', blot: [48, 28, 14], blotA: 0.28, vign: [28, 14, 6], vignA: 0.55, fibers: 0.08, stains: 0, grain: 0.10, leather: true },
+  leather:   { base: '#d2b184', blot: [150, 108, 62], blotA: 0.18, vign: [150, 108, 64], vignA: 0.28, fibers: 0.07, stains: 0, grain: 0.08, leather: true },
   folded:    { base: '#efe2c4', blot: [160, 128, 78], blotA: 0.16, vign: [120, 90, 48], vignA: 0.28, fibers: 0.06, stains: 0, grain: 0.06, folds: true },
   cream:     { base: '#f6efdc', blot: [210, 190, 150], blotA: 0.14, vign: [190, 165, 120], vignA: 0.20, fibers: 0.05, stains: 0, grain: 0.04 },
   mint:      { base: '#eaf1e2', blot: [170, 200, 170], blotA: 0.16, vign: [140, 170, 140], vignA: 0.20, fibers: 0.04, stains: 0, grain: 0.04 },
@@ -103,7 +103,7 @@ function paintLeather(ctx, W, H, s, rng) {
   const n = Math.floor((W * H) / (140 * Math.max(0.35, s * s)));
   for (let i = 0; i < n; i++) {
     const x = rng() * W, y = rng() * H, r = (0.6 + rng() * 1.4) * s;
-    ctx.fillStyle = rng() < 0.5 ? 'rgba(40,22,10,0.18)' : 'rgba(210,170,110,0.10)';
+    ctx.fillStyle = rng() < 0.5 ? 'rgba(120,78,40,0.14)' : 'rgba(245,220,175,0.16)';
     ctx.beginPath(); ctx.ellipse(x, y, r * 1.3, r, rng() * 3, 0, Math.PI * 2); ctx.fill();
   }
   ctx.restore();
