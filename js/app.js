@@ -4,16 +4,22 @@ import { renderPaper, PAPERS, PAPER_KEYS, paperBaseColor } from './paper.js';
 import { renderLayerContents, renderDocument, drawStroke, drawStamp, itemBox, imageCache, LAND_DEFAULTS, pathRiver } from './render.js';
 import { t, setLang, getLang, applyI18n, stampName } from './i18n.js';
 import * as store from './store.js';
+import { STYLE_KEYS, styleOf, styleName, landOf } from './styles.js';
+import { PATH_KINDS, nodesFromFreehand, hitPath, pathMidpoints, snapTarget, samplePath, pathLength, nearestOnPath, defaultScale, defaultTravel, formatDistance, riverWidthAt } from './paths.js';
+import { migrateDoc, applyStylePaper } from './migrate.js';
+import { jpegPdf, canvasJpeg } from './pdf.js';
 
 const BUNDLED_FONTS = ['EB Garamond', 'Cormorant Garamond', 'Philosopher', 'Marck Script', 'Kurale', 'Cinzel', 'Cinzel Decorative', 'IM Fell English SC', 'Pirata One', 'Forum', 'Bad Script'];
 const PRESETS = [
   ['a4l', 'A4 · 300 dpi ⟷', 3508, 2480], ['a4p', 'A4 · 300 dpi ↕', 2480, 3508], ['a3l', 'A3 · 300 dpi ⟷', 4961, 3508], ['a3p', 'A3 · 300 dpi ↕', 3508, 4961],
   ['a4l150', 'A4 · 150 dpi ⟷', 1754, 1240], ['hd', 'Full HD 1920×1080', 1920, 1080], ['4k', '4K 3840×2160', 3840, 2160], ['sq', '3000×3000', 3000, 3000], ['custom', null, 0, 0]
 ];
-const THEME_TOOL_COLORS = {
-  ink: { pen: '#2b1d12', water: '#9fb4ad', river: '#2b1d12', road: '#4a2f1b', text: '#2b1d12', halo: '#f1e2bf' },
-  pastel: { pen: '#5c4b3d', water: '#a9d6d3', river: '#6fa6ad', road: '#9a7a62', text: '#5c4b3d', halo: '#f7f0df' }
-};
+const THEME_TOOL_COLORS = Object.fromEntries(STYLE_KEYS.map(k => [k, styleOf(k).tools]));
+const PRINTS = [
+  ['canvas', null, 0, 0],
+  ['a5', 'A5', 148, 210], ['a4', 'A4', 210, 297], ['a3', 'A3', 297, 420], ['a2', 'A2', 420, 594],
+  ['p3040', '30×40 см', 300, 400], ['p5070', '50×70 см', 500, 700], ['p6090', '60×90 см', 600, 900]
+];
 
 // ---------------- state ----------------
 let doc = null;
@@ -26,6 +32,11 @@ const defaultsOpts = () => ({
   eraser: { size: 50, opacity: 1 },
   river: { size: 10, opacity: 1, color: THEME_TOOL_COLORS.ink.river, reverse: false, mode: 'channel', chSize: 46, taper: 0.1 },
   road: { size: 4, opacity: 1, color: THEME_TOOL_COLORS.ink.road, roadStyle: 'dashed' },
+  paths: { kind: 'road', width: 4, smooth: 0.6, snap: true },
+  region: { clipToCoast: true, name: '' },
+  terrain: { biome: 'forest', size: 70 },
+  ruler: { alongRoad: false },
+  pin: { name: '' },
   stamp: { key: 'mtn-peak', size: 1, scatter: false, density: 0.5, jitter: 0.3, mix: true, cat: 'mountains' },
   text: { font: 'EB Garamond', size: 70, color: THEME_TOOL_COLORS.ink.text, halo: true, haloColor: THEME_TOOL_COLORS.ink.halo, bold: false, italic: false, curve: 0, spacing: 0.04 },
 });
@@ -33,6 +44,11 @@ let opts = defaultsOpts();
 try { const o = JSON.parse(localStorage.getItem('fmap-opts') || 'null'); if (o) for (const k in opts) Object.assign(opts[k], o[k] || {}); } catch { }
 const saveOpts = () => localStorage.setItem('fmap-opts', JSON.stringify(opts));
 let sel = null; // {layerId, itemId}
+let draft = null; // path or region being drawn
+let nodeSel = -1;
+let rulerPts = [];
+let mapTab = 'scale';
+let calibPick = null; // 'A' | 'B'
 let history = [], hIdx = -1;
 let fileHandle = null;
 const caches = new Map(); // layerId -> {canvas, dirty, land:{}}
@@ -47,7 +63,7 @@ function newDoc(w = 3508, h = 2480, style = 'ink', title) {
   const names = t('layerNames');
   const roles = ['sea', 'land', 'paths', 'objects', 'labels', 'frame', 'above'];
   const layers = roles.map((r, i) => makeLayer(names[i], r));
-  return { app: 'fantasy-map-studio', version: 1, title: title || t('untitled'), width: w, height: h, style, paper: { type: style === 'pastel' ? 'cream' : 'parchment', seed: Math.floor(Math.random() * 1e6), color: null }, layers, activeLayer: layers[1].id, assets: { stamps: {}, fonts: {} }, created: new Date().toISOString() };
+  return { app: 'fantasy-map-studio', version: 2, title: title || t('untitled'), width: w, height: h, style, paper: { type: styleOf(style).paper || 'parchment', seed: Math.floor(Math.random() * 1e6), color: null }, layers, activeLayer: layers[1].id, assets: { stamps: {}, fonts: {}, overrides: {} }, scale: defaultScale(), travel: defaultTravel(), created: new Date().toISOString() };
 }
 const layerById = (id) => doc.layers.find(l => l.id === id);
 const activeLayer = () => layerById(doc.activeLayer) || doc.layers[doc.layers.length - 1];
@@ -69,7 +85,7 @@ function ensurePaper() {
 const serialize = () => JSON.stringify(doc, (k, v) => (k.startsWith('_') ? undefined : v));
 
 // ---------------- history / autosave ----------------
-function snap() { return JSON.stringify({ layers: doc.layers, width: doc.width, height: doc.height, style: doc.style, paper: doc.paper, activeLayer: doc.activeLayer, title: doc.title }, (k, v) => (k.startsWith('_') ? undefined : v)); }
+function snap() { return JSON.stringify({ layers: doc.layers, width: doc.width, height: doc.height, style: doc.style, paper: doc.paper, activeLayer: doc.activeLayer, title: doc.title, scale: doc.scale, travel: doc.travel, assets: doc.assets }, (k, v) => (k.startsWith('_') ? undefined : v)); }
 function pushHistory() {
   history = history.slice(0, hIdx + 1); history.push(snap()); if (history.length > 80) history.shift(); hIdx = history.length - 1;
   updateUndoButtons(); scheduleAutosave();
@@ -104,11 +120,14 @@ function draw() {
   // checker for transparent paper
   if (PAPERS[doc.paper.type]?.none) { g.fillStyle = '#fff'; g.fillRect(0, 0, doc.width, doc.height); }
   g.drawImage(ensurePaper(), 0, 0, doc.width, doc.height);
+  const st = styleOf(doc.style);
+  if (st.seaWash) { g.fillStyle = st.seaWash; g.globalAlpha = 0.55; g.fillRect(0, 0, doc.width, doc.height); g.globalAlpha = 1; }
   for (const layer of doc.layers) {
     if (!layer.visible) continue;
     const c = (live && live.layerId === layer.id && live.liveCache) ? caches.get(layer.id) : ensureCache(layer);
     g.globalAlpha = layer.opacity ?? 1; g.drawImage(c.canvas, 0, 0, doc.width, doc.height); g.globalAlpha = 1;
   }
+  if (doc.scale && doc.scale.showBar) drawViewScaleBar(g);
   drawOverlay(g, d);
   $('#stZoom').textContent = `${t('zoom')}: ${Math.round(view.zoom * 100)}%`;
 }
@@ -116,7 +135,7 @@ function drawOverlay(g, d) {
   const px = 1 / view.zoom;
   // selection
   const it = sel && findItem(sel.itemId);
-  if (it) {
+  if (it && it.type !== 'path' && it.type !== 'region') {
     const b = itemBox(it);
     if (b) {
       g.save(); g.translate(b.cx, b.cy); g.rotate(b.rot * Math.PI / 180);
@@ -129,8 +148,12 @@ function drawOverlay(g, d) {
     }
   }
   if (live && live.kind === 'lasso') { g.strokeStyle = '#e2c487'; g.lineWidth = 2 * px; g.beginPath(); live.item.pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.closePath(); g.stroke(); g.fillStyle = '#e2c48733'; g.fill(); }
+  drawDraft(g, px);
+  const pathSel = it && it.type === 'path' ? it : null;
+  if (pathSel) drawPathHandles(g, pathSel, px);
+  if (rulerPts.length) drawRuler(g, px);
   if (!hover) return;
-  const brushTools = { pen: 1, land: 1, water: 1, eraser: 1, river: 1, road: 1 };
+  const brushTools = { pen: 1, land: 1, water: 1, eraser: 1, river: 1, road: 1, terrain: 1 };
   if (brushTools[tool] && !(tool === 'land' && opts.land.shape === 'lasso')) {
     const r = toolSize() / 2; g.strokeStyle = '#fff'; g.lineWidth = 1 * px; g.beginPath(); g.arc(hover[0], hover[1], Math.max(r, 2 * px), 0, 7); g.stroke();
     g.strokeStyle = '#000'; g.beginPath(); g.arc(hover[0], hover[1], Math.max(r, 2 * px) + px, 0, 7); g.stroke();
@@ -188,10 +211,13 @@ function makeStampItem(x, y, key, seed, scaleMul = 1) {
   return { id: uid(), type: 'stamp', key, x: r1(x), y: r1(y), w: r1(def.w * u), h: r1(def.h * u), rot: 0, seed };
 }
 function hitTest(x, y) {
+  const tol = 8 / view.zoom;
   for (let li = doc.layers.length - 1; li >= 0; li--) {
     const l = doc.layers[li]; if (!l.visible || l.locked) continue;
     for (let i = l.items.length - 1; i >= 0; i--) {
-      const it = l.items[i]; const b = itemBox(it); if (!b) continue;
+      const it = l.items[i];
+      if (it.type === 'path' && hitPath(it, x, y, tol) != null) return { layer: l, item: it };
+      const b = itemBox(it); if (!b) continue;
       if (it.type === 'stamp' && STAMP_MAP[it.key]?.frame) { // frames: only the border band is clickable
         const m = Math.min(doc.width, doc.height) * 0.06; if (x > m && y > m && x < doc.width - m && y < doc.height - m) continue;
       }
@@ -210,7 +236,71 @@ function handleHit(sx, sy) {
   for (const [hx, hy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { const p = pt(hx * b.w / 2, hy * b.h / 2); if (Math.hypot(sx - p[0], sy - p[1]) < 10) return 'scale'; }
   return null;
 }
-function select(layer, item) { sel = item ? { layerId: layer.id, itemId: item.id } : null; if (layer) doc.activeLayer = layer.id; renderLayers(); renderProps(); requestDraw(); }
+function select(layer, item) { sel = item ? { layerId: layer.id, itemId: item.id } : null; nodeSel = -1; if (layer) doc.activeLayer = layer.id; renderLayers(); renderProps(); requestDraw(); }
+function pathsLayer() { return doc.layers.find(l => l.role === 'paths' && !l.locked) || activeLayer(); }
+function landLayer() { return doc.layers.find(l => l.role === 'land') || activeLayer(); }
+function touchLand() { const l = landLayer(); if (l) markDirty(l); }
+function snapXY(x, y, ignoreId) {
+  if (!opts.paths.snap) return { x, y };
+  const hit = snapTarget(doc, x, y, 14 / view.zoom, ignoreId);
+  return hit ? { x: hit.x, y: hit.y, hit } : { x, y };
+}
+function drawViewScaleBar(g) {
+  const sc = doc.scale; if (!sc) return;
+  const kmPerPx = sc.kmPerPx || (sc.widthKm ? sc.widthKm / doc.width : null);
+  if (!kmPerPx) return;
+  g.save();
+  g.strokeStyle = styleOf(doc.style).label.color; g.fillStyle = g.strokeStyle; g.lineWidth = 2;
+  const pxLen = 120;
+  const km = pxLen * kmPerPx;
+  g.beginPath(); const x = 28, y = doc.height - 28; g.moveTo(x, y); g.lineTo(x + pxLen, y); g.stroke();
+  g.font = '16px "EB Garamond", serif'; g.fillText(formatDistance(km, sc.unit), x, y - 8);
+  g.restore();
+}
+function drawDraft(g, px) {
+  if (!draft) return;
+  g.save(); g.strokeStyle = '#e2c487'; g.fillStyle = '#e2c487'; g.lineWidth = 2 * px;
+  const nodes = draft.nodes || [];
+  if (draft.free && draft.free.length) { g.beginPath(); draft.free.forEach((p, i) => i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)); g.stroke(); }
+  else if (nodes.length) {
+    const samples = samplePath(nodes, false, 6);
+    g.beginPath(); samples.forEach((p, i) => i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)); g.stroke();
+    for (const n of nodes) { g.beginPath(); g.arc(n.x, n.y, 4 * px, 0, 7); g.fill(); }
+  }
+  g.restore();
+}
+function drawPathHandles(g, it, px) {
+  g.save();
+  g.strokeStyle = '#7fd3d8'; g.lineWidth = 1.5 * px;
+  const samples = samplePath(it.nodes, it.closed, 6);
+  g.beginPath(); samples.forEach((p, i) => i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)); g.stroke();
+  for (const m of pathMidpoints(it)) { g.fillStyle = '#d7f4f5'; g.beginPath(); g.arc(m.x, m.y, 3.5 * px, 0, 7); g.fill(); }
+  it.nodes.forEach((n, i) => {
+    g.fillStyle = i === nodeSel ? '#e2c487' : '#fff'; g.strokeStyle = '#2a7d83';
+    g.beginPath(); g.arc(n.x, n.y, 5.5 * px, 0, 7); g.fill(); g.stroke();
+  });
+  if (it.nodes.length > 1) {
+    for (const end of extendHandles(it)) {
+      g.fillStyle = '#6b5124'; g.beginPath(); g.arc(end.x, end.y, 8 * px, 0, 7); g.fill();
+      g.fillStyle = '#fff'; g.font = `${12 * px}px sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('+', end.x, end.y);
+    }
+  }
+  g.restore();
+}
+function drawRuler(g, px) {
+  g.save(); g.strokeStyle = '#e2c487'; g.fillStyle = '#e2c487'; g.lineWidth = 2 * px;
+  g.beginPath(); rulerPts.forEach((p, i) => i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)); g.stroke();
+  let km = 0;
+  for (let i = 1; i < rulerPts.length; i++) km += segKm(rulerPts[i - 1], rulerPts[i]);
+  const last = rulerPts[rulerPts.length - 1];
+  g.font = `${14 * px}px "EB Garamond", serif`; g.fillText(formatDistance(km, doc.scale?.unit || 'km'), last.x + 8 * px, last.y - 8 * px);
+  g.restore();
+}
+function kmPerPx() {
+  const sc = doc.scale || defaultScale();
+  return sc.kmPerPx || (sc.widthKm ? sc.widthKm / doc.width : 1);
+}
+function segKm(a, b) { return Math.hypot(b.x - a.x, b.y - a.y) * kmPerPx(); }
 function deleteSelected() { const it = sel && findItem(sel.itemId); if (!it) return; const l = findItemLayer(it.id); if (l.locked) return; l.items = l.items.filter(i => i !== it); sel = null; markDirty(l); renderProps(); pushHistory(); }
 function duplicateSelected() { const it = sel && findItem(sel.itemId); if (!it) return; const l = findItemLayer(it.id); const c = JSON.parse(JSON.stringify(it)); c.id = uid(); c.x += 20 * unit(); c.y += 20 * unit(); l.items.push(c); select(l, c); markDirty(l); pushHistory(); }
 
@@ -228,6 +318,16 @@ view$.addEventListener('wheel', (e) => {
   else { view.ox -= e.deltaX || e.deltaY; requestDraw(); }
 }, { passive: false });
 view$.addEventListener('contextmenu', e => e.preventDefault());
+view$.addEventListener('dblclick', (e) => {
+  const [sx, sy] = evPos(e); const [x, y] = toDoc(sx, sy);
+  if (draft) { commitDraft(); return; }
+  const it = sel && findItem(sel.itemId);
+  if (it && it.type === 'path') {
+    for (let i = 0; i < it.nodes.length; i++) if (Math.hypot(it.nodes[i].x - x, it.nodes[i].y - y) < 12 / view.zoom) {
+      it.nodes[i].corner = !it.nodes[i].corner; markDirty(findItemLayer(it.id)); touchLand(); pushHistory(); requestDraw(); return;
+    }
+  }
+});
 function zoomAt(sx, sy, f) { const [x, y] = toDoc(sx, sy); view.zoom = clamp(view.zoom * f, 0.02, 8); view.ox = sx - x * view.zoom; view.oy = sy - y * view.zoom; requestDraw(); }
 function evPos(e) { const r = view$.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
 
@@ -237,13 +337,43 @@ function onDown(e) {
   if (pointers.size === 2) { const ps = [...pointers.values()]; live = { kind: 'pinch', d0: Math.hypot(ps[0][0] - ps[1][0], ps[0][1] - ps[1][1]), z0: view.zoom, c0: [(ps[0][0] + ps[1][0]) / 2, (ps[0][1] + ps[1][1]) / 2], o0: [view.ox, view.oy] }; return; }
   if (e.button === 1 || e.button === 2 || spaceDown || tool === 'hand') { live = { kind: 'pan', sx, sy, ox: view.ox, oy: view.oy }; return; }
   if (e.button !== 0) return;
+  if (calibPick) {
+    const hit = hitTest(x, y);
+    const name = hit && (hit.item.name || hit.item.text) || '';
+    if (calibPick === 'A') doc.scale.placeA = { x, y, name, id: hit && hit.item.id };
+    else doc.scale.placeB = { x, y, name, id: hit && hit.item.id };
+    calibPick = null; buildMapPop(); pushHistory(); toast(t('calib')); return;
+  }
   if (tool === 'select') {
-    const h = handleHit(sx, sy); const it = sel && findItem(sel.itemId);
+    const it = sel && findItem(sel.itemId);
+    if (it && it.type === 'path') {
+      const handle = pathHandleAt(it, x, y);
+      if (handle) {
+        if (handle.kind === 'node' && e.altKey) { if (it.nodes.length > 2) { it.nodes.splice(handle.i, 1); markDirty(findItemLayer(it.id)); touchLand(); pushHistory(); renderProps(); } return; }
+        live = { kind: 'node', item: it, layerId: findItemLayer(it.id).id, handle, moved: false };
+        nodeSel = handle.kind === 'node' ? handle.i : -1; requestDraw(); return;
+      }
+    }
+    const h = it && it.type !== 'path' ? handleHit(sx, sy) : null;
     if (h && it) { const b = itemBox(it); live = { kind: h, item: it, layerId: findItemLayer(it.id).id, cx: b.cx, cy: b.cy, sx: x, sy: y, w: it.w, h: it.h, size: it.size, rot: it.rot || 0 }; return; }
     const hit = hitTest(x, y);
+    if (hit && hit.item.type === 'path') { select(hit.layer, hit.item); return; }
     if (hit) { select(hit.layer, hit.item); live = { kind: 'move', item: hit.item, layerId: hit.layer.id, sx: x, sy: y, ix: hit.item.x, iy: hit.item.y, moved: false }; }
     else select(null, null);
     return;
+  }
+  if (tool === 'paths' || tool === 'region') { startDraft(x, y, tool === 'region'); return; }
+  if (tool === 'ruler') { addRulerPoint(x, y, e.shiftKey); return; }
+  if (tool === 'pin') {
+    const layer = doc.layers.find(l => l.role === 'labels') || activeLayer();
+    const it = { id: uid(), type: 'pin', x: r1(x), y: r1(y), name: opts.pin.name || t('defText'), wiki: '' };
+    layer.items.push(it); select(layer, it); markDirty(layer); pushHistory(); return;
+  }
+  if (tool === 'terrain') {
+    const layer = activeLayer();
+    if (!layer.visible || layer.locked) { toast(t(layer.locked ? 'layerLocked' : 'layerHidden').replace('%s', layer.name), 5000); return; }
+    const item = { id: uid(), type: 'terrain', biome: opts.terrain.biome, size: opts.terrain.size, pts: [[r1(x), r1(y)]], opacity: 0.55 };
+    startLiveCache(layer); live.kind = 'stroke'; live.item = item; liveStrokeRender(); return;
   }
   const channel = tool === 'river' && opts.river.mode === 'channel';
   const layer = channel ? (doc.layers.find(l => l.role === 'land') || activeLayer()) : (tool === 'land' ? landTarget() : activeLayer());
@@ -301,8 +431,13 @@ function liveStrokeRender() {
     if (it.mode === 'erase') { g.globalCompositeOperation = 'destination-out'; g.strokeStyle = '#000'; } else { g.strokeStyle = L.color; g.globalAlpha = Math.max(0.6, L.alpha); }
     g.beginPath(); it.pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); if (it.pts.length === 1) g.lineTo(it.pts[0][0] + 0.1, it.pts[0][1]); g.stroke(); g.restore();
   } else {
-    if (!liveTmp || liveTmp.width !== c.canvas.width || liveTmp.height !== c.canvas.height) liveTmp = makeCanvas(c.canvas.width, c.canvas.height);
-    drawStroke(g, it, ws, () => liveTmp);
+    if (it.type === 'terrain') {
+      g.save(); g.setTransform(ws, 0, 0, ws, 0, 0); g.lineCap = 'round'; g.lineWidth = it.size; g.strokeStyle = '#8aa56a'; g.globalAlpha = 0.55;
+      g.beginPath(); it.pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.stroke(); g.restore();
+    } else {
+      if (!liveTmp || liveTmp.width !== c.canvas.width || liveTmp.height !== c.canvas.height) liveTmp = makeCanvas(c.canvas.width, c.canvas.height);
+      drawStroke(g, it, ws, () => liveTmp);
+    }
   }
   requestDraw();
 }
@@ -329,7 +464,30 @@ function onMove(e) {
   if (!live) { requestDraw(); return; }
   if (live.kind === 'pinch' && pointers.size === 2) { const ps = [...pointers.values()]; const dd = Math.hypot(ps[0][0] - ps[1][0], ps[0][1] - ps[1][1]); const c = [(ps[0][0] + ps[1][0]) / 2, (ps[0][1] + ps[1][1]) / 2]; const z = clamp(live.z0 * dd / live.d0, 0.02, 8); const dx = (live.c0[0] - live.o0[0]) / live.z0, dy = (live.c0[1] - live.o0[1]) / live.z0; view.zoom = z; view.ox = c[0] - dx * z; view.oy = c[1] - dy * z; requestDraw(); return; }
   if (live.kind === 'pan') { view.ox = live.ox + sx - live.sx; view.oy = live.oy + sy - live.sy; requestDraw(); return; }
-  if (live.kind === 'move') { live.item.x = r1(live.ix + x - live.sx); live.item.y = r1(live.iy + y - live.sy); live.moved = true; markDirty(layerById(live.layerId)); return; }
+  if (live.kind === 'move') {
+    if (live.item.type === 'path' || live.item.type === 'region') {
+      const dx = x - live.sx, dy = y - live.sy;
+      live.item.nodes = live.nodes0.map(n => ({ ...n, x: r1(n.x + dx), y: r1(n.y + dy) }));
+    } else { live.item.x = r1(live.ix + x - live.sx); live.item.y = r1(live.iy + y - live.sy); }
+    live.moved = true; markDirty(layerById(live.layerId)); if (live.item.kind === 'river') touchLand(); return;
+  }
+  if (live.kind === 'node') {
+    const p = snapXY(x, y, live.item.id);
+    if (live.handle.kind === 'node') { live.item.nodes[live.handle.i].x = r1(p.x); live.item.nodes[live.handle.i].y = r1(p.y); }
+    else if (live.handle.kind === 'extend') {
+      if (!live.extended) {
+        if (live.handle.end === 0) { live.item.nodes.unshift({ x: r1(p.x), y: r1(p.y) }); live.handle.i = 0; }
+        else { live.item.nodes.push({ x: r1(p.x), y: r1(p.y) }); live.handle.i = live.item.nodes.length - 1; }
+        live.extended = true;
+      } else { const n = live.item.nodes[live.handle.i]; n.x = r1(p.x); n.y = r1(p.y); }
+    }
+    live.moved = true; markDirty(layerById(live.layerId)); if (live.item.kind === 'river' || live.item.kind === 'stream') touchLand(); return;
+  }
+  if (draft && draft.down) {
+    draft.moved = draft.moved || Math.hypot(x - draft.x0, y - draft.y0) * view.zoom > 5;
+    if (draft.moved) { draft.free = draft.free || []; draft.free.push({ x, y }); requestDraw(); }
+    return;
+  }
   if (live.kind === 'scale') {
     const f = Math.max(0.02, Math.hypot(x - live.cx, y - live.cy) / Math.max(1e-6, Math.hypot(live.sx - live.cx, live.sy - live.cy)));
     if (live.item.type === 'text') live.item.size = r1(Math.max(2, live.size * f)); else { live.item.w = r1(live.w * f); live.item.h = r1(live.h * f); }
@@ -383,13 +541,97 @@ function checkLostRelease(e) {
 }
 function finishLive(opts_ = {}) {
   if (swPendingReload && (!live || live.kind === 'stroke' || live.kind === 'lasso' || live.kind === 'scatter')) setTimeout(() => { if (!live) tryUpdateReload(); }, 50);
+  if (draft && draft.down) { finishDraftPointer(); return; }
   if (!live) return; const L = live; live = null;
   if (L.kind === 'pinch' || L.kind === 'pan') { requestDraw(); return; }
   const layer = layerById(L.layerId);
-  if (L.kind === 'stroke') { const it = L.item; if (it.pts.every(p => p.length === 3 && p[2] === 1)) it.pts = it.pts.map(p => [p[0], p[1]]); layer.items.push(it); markDirty(layer); pushHistory(); if (it.type === 'land') warnLandIssues(layer, it); return; }
+  if (L.kind === 'stroke') { const it = L.item; if (it.pts && it.pts.every(p => p.length === 3 && p[2] === 1)) it.pts = it.pts.map(p => [p[0], p[1]]); layer.items.push(it); markDirty(layer); pushHistory(); if (it.type === 'land') warnLandIssues(layer, it); return; }
   if (L.kind === 'lasso') { if (L.item.pts.length > 2) { layer.items.push(L.item); markDirty(layer); pushHistory(); warnLandIssues(layer, L.item); } else toast(t('wLassoShort'), 4000); requestDraw(); return; }
   if (L.kind === 'scatter') { L.batch.sort((a, b) => a.y - b.y); layer.items.push(...L.batch); markDirty(layer); if (L.batch.length) pushHistory(); return; }
-  if (L.moved) { markDirty(layer); pushHistory(); renderProps(); }
+  if (L.moved) { markDirty(layer); if (L.item && (L.item.kind === 'river' || L.item.kind === 'stream')) touchLand(); pushHistory(); renderProps(); }
+}
+
+function extendHandles(it) {
+  const n = it.nodes; if (n.length < 2) return [];
+  const out = [];
+  const place = (end, prev) => {
+    const dx = end.x - prev.x, dy = end.y - prev.y, len = Math.hypot(dx, dy) || 1;
+    const off = 18 / view.zoom;
+    out.push({ x: end.x + dx / len * off, y: end.y + dy / len * off });
+  };
+  place(n[0], n[1]); place(n[n.length - 1], n[n.length - 2]);
+  return out;
+}
+function pathHandleAt(it, x, y) {
+  const tol = 10 / view.zoom;
+  const ext = extendHandles(it);
+  if (ext[1] && Math.hypot(ext[1].x - x, ext[1].y - y) <= tol * 1.2) return { kind: 'extend', end: 1 };
+  if (ext[0] && Math.hypot(ext[0].x - x, ext[0].y - y) <= tol * 1.2) return { kind: 'extend', end: 0 };
+  for (let i = 0; i < it.nodes.length; i++) if (Math.hypot(it.nodes[i].x - x, it.nodes[i].y - y) <= tol) return { kind: 'node', i };
+  for (const m of pathMidpoints(it)) if (Math.hypot(m.x - x, m.y - y) <= tol) {
+    it.nodes.splice(m.after + 1, 0, { x: m.x, y: m.y });
+    markDirty(findItemLayer(it.id));
+    return { kind: 'node', i: m.after + 1 };
+  }
+  return null;
+}
+function startDraft(x, y, region) {
+  const p = snapXY(x, y);
+  if (!draft) draft = { region, nodes: [], free: null, kind: region ? 'region' : opts.paths.kind };
+  draft.down = true; draft.x0 = x; draft.y0 = y; draft.moved = false; draft.free = null;
+  draft.pending = { x: r1(p.x), y: r1(p.y), hit: p.hit };
+  requestDraw();
+}
+function finishDraftPointer() {
+  if (!draft) return;
+  draft.down = false;
+  if (draft.moved && draft.free && draft.free.length > 2) {
+    const eps = Math.max(3, 8 / Math.max(0.2, view.zoom) * (1.2 - (opts.paths.smooth || 0.6)));
+    const nodes = nodesFromFreehand(draft.free.map(p => [p.x, p.y]), eps);
+    draft.nodes.push(...nodes);
+    draft.free = null;
+    commitDraft();
+    return;
+  }
+  if (draft.pending) draft.nodes.push({ x: draft.pending.x, y: draft.pending.y });
+  draft.pending = null; draft.free = null; requestDraw();
+}
+function commitDraft() {
+  if (!draft || draft.nodes.length < (draft.region ? 3 : 2)) { draft = null; requestDraw(); return; }
+  const layer = draft.region ? (doc.layers.find(l => l.role === 'objects') || activeLayer()) : pathsLayer();
+  let item;
+  if (draft.region) item = { id: uid(), type: 'region', nodes: draft.nodes, name: opts.region.name || '', clipToCoast: !!opts.region.clipToCoast, opacity: 1 };
+  else {
+    const kind = opts.paths.kind;
+    item = { id: uid(), type: 'path', kind, nodes: draft.nodes, closed: false, width: kind === 'river' ? Math.max(opts.paths.width, opts.river.chSize || 28) : opts.paths.width, name: '', label: false, carve: kind === 'river', opacity: 1, seed: Math.floor(Math.random() * 1e6), bridges: true };
+    const end = item.nodes[item.nodes.length - 1];
+    const hit = snapTarget(doc, end.x, end.y, 16 / view.zoom, null);
+    if (hit && hit.river && kind === 'river') { end.x = hit.x; end.y = hit.y; item.joinWidth = hit.width; }
+  }
+  layer.items.push(item); draft = null; select(layer, item); markDirty(layer); if (item.kind === 'river') touchLand(); pushHistory();
+}
+function cancelDraft() { draft = null; requestDraw(); }
+function addRulerPoint(x, y, along) {
+  if (along) {
+    let best = null;
+    for (const l of doc.layers) for (const it of l.items) if (it.type === 'path' && (it.kind === 'road' || it.kind === 'trail')) {
+      const n = nearestOnPath(it, x, y); if (n && (!best || n.d < best.d)) best = { ...n, item: it };
+    }
+    if (best) { rulerPts.push({ x: best.x, y: best.y, road: best.item.id, t: best.t }); requestDraw(); showRulerStatus(); return; }
+  }
+  rulerPts.push({ x, y }); requestDraw(); showRulerStatus();
+}
+function showRulerStatus() {
+  let km = 0;
+  for (let i = 1; i < rulerPts.length; i++) {
+    const a = rulerPts[i - 1], b = rulerPts[i];
+    if (a.road && a.road === b.road) {
+      const it = findItem(a.road); const samples = samplePath(it.nodes, false, 6);
+      km += Math.abs(pathLength(samples) * (b.t - a.t)) * kmPerPx();
+    } else km += segKm(a, b);
+  }
+  const days = doc.travel ? km / Math.max(1, (doc.travel[doc.travel.mode] || 30) * (doc.travel.tempo || 1)) : 0;
+  status(formatDistance(km, doc.scale?.unit || 'km') + ' · ' + t('journey') + ': ' + (Math.round(days * 10) / 10));
 }
 function placeFrame(key) {
   let layer = activeLayer();
@@ -409,21 +651,34 @@ const ICONS = {
   eraser: '<path d="M4 15.5l8.5-8.5 6 6-6.5 6.5H8zM12 19.5h8"/>',
   river: '<path d="M3 5c5 0 4 5 9 5s5 4 9 9" stroke-width="2.6"/>',
   road: '<path d="M4 20L20 4" stroke-dasharray="3 3" stroke-width="2.4"/>',
+  paths: '<path d="M4 18c4-8 6-2 10-8 2-3 4-2 6-6"/><circle cx="4" cy="18" r="1.4"/><circle cx="14" cy="10" r="1.4"/><circle cx="20" cy="4" r="1.4"/>',
+  region: '<path d="M5 7l6-3 8 3-1 9-8 3-6-4z"/>',
+  terrain: '<path d="M4 16c2-6 4-6 6 0M10 16c2-7 4-7 6 0M15 17c1.5-4 3-4 4.5 0"/>',
+  ruler: '<path d="M4 16L16 4l4 4L8 20z"/><path d="M8 12l2 2M11 9l2 2"/>',
+  pin: '<path d="M12 21s6-6.2 6-10a6 6 0 1 0-12 0c0 3.8 6 10 6 10z"/><circle cx="12" cy="11" r="1.6"/>',
   stamp: '<path d="M2.5 19l6.5-11 4 6.5 2.5-3.5 6 8z"/>',
-  text: '<path d="M5 5h14M12 5v14M9 19h6"/>'
+  text: '<path d="M5 5h14M12 5v14M9 19h6"/>',
+  export: '<path d="M12 4v10M8 8l4-4 4 4M5 16v3h14v-3"/>'
 };
-const TOOLS = ['select', 'hand', '|', 'pen', 'land', 'water', 'eraser', 'river', 'road', '|', 'stamp', 'text'];
+const TOOLS = ['select', 'hand', '|', 'pen', 'land', 'water', 'eraser', 'terrain', '|', 'paths', 'region', 'stamp', 'text', 'pin', 'ruler', '|', 'export'];
 function buildToolbar() {
   const tb = $('#toolbar'); tb.innerHTML = '';
   for (const k of TOOLS) {
     if (k === '|') { tb.appendChild(document.createElement('hr')); continue; }
     const b = document.createElement('button'); b.dataset.tool = k; b.title = t('t_' + k);
-    b.innerHTML = `<svg viewBox="0 0 24 24">${ICONS[k]}</svg>`; b.onclick = () => setTool(k); tb.appendChild(b);
+    if (k === 'export') b.classList.add('exportish');
+    b.innerHTML = `<svg viewBox="0 0 24 24">${ICONS[k]}</svg>`;
+    b.onclick = () => { if (k === 'export') { updateExportInfo(); $('#dlgExport').showModal(); } else setTool(k); };
+    tb.appendChild(b);
   }
   markTool();
 }
 function markTool() { document.querySelectorAll('#toolbar button').forEach(b => b.classList.toggle('on', b.dataset.tool === tool)); view$.style.cursor = tool === 'hand' ? 'grab' : tool === 'select' ? 'default' : 'crosshair'; }
-function setTool(k) { tool = k; markTool(); buildOptbar(); requestDraw(); }
+function setTool(k) {
+  if (k === 'river') { opts.paths.kind = 'river'; k = 'paths'; }
+  if (k === 'road') { opts.paths.kind = 'road'; k = 'paths'; }
+  tool = k; if (k !== 'paths' && k !== 'region') draft = null; markTool(); buildOptbar(); requestDraw();
+}
 
 function ctlRange(label, obj, key, min, max, step, onChange, fmt) {
   const l = document.createElement('label'); l.innerHTML = `<span>${label}</span>`;
@@ -471,7 +726,16 @@ function buildOptbar() {
   if (tool === 'text') {
     ob.append(ctlRange(t('size'), o, 'size', 10, 400, 1, sv), ctlColor(t('color'), o, 'color', sv), ctlSelect(t('font'), o, 'font', fontOptions(), sv), ctlCheck(t('halo'), o, 'halo', sv), ctlRange(t('curve'), o, 'curve', -1, 1, 0.01, sv, x => Math.round(x * 100)));
   }
-  if (tool === 'select' || tool === 'hand') { const n = document.createElement('span'); n.className = 'note'; n.textContent = t('helpText'); n.style.color = 'var(--muted)'; ob.append(n); }
+  if (tool === 'select' || tool === 'hand') { const n = document.createElement('span'); n.className = 'note'; n.textContent = t('helpText') + ' ' + t('nodeHint'); n.style.color = 'var(--muted)'; ob.append(n); }
+  if (tool === 'paths') {
+    ob.append(ctlSelect(t('pathKind'), opts.paths, 'kind', PATH_KINDS.map(k => [k, t('k_' + k)]), () => { sv(); buildOptbar(); }));
+    ob.append(ctlRange(t('size'), opts.paths, 'width', 1, 40, 0.5, sv), ctlRange(t('smooth'), opts.paths, 'smooth', 0, 1, 0.05, sv), ctlCheck(t('snap'), opts.paths, 'snap', sv));
+    const n = document.createElement('span'); n.className = 'note'; n.textContent = t('pathHint'); ob.append(n);
+  }
+  if (tool === 'region') { ob.append(ctlCheck(t('clipCoast'), opts.region, 'clipToCoast', sv)); const n = document.createElement('span'); n.className = 'note'; n.textContent = t('regionHint'); ob.append(n); }
+  if (tool === 'terrain') ob.append(ctlSelect(t('t_terrain'), opts.terrain, 'biome', ['forest','pine','taiga','steppe','savanna','desert','dunes','swamp','marsh','snow','tundra','fields','orchard','heath','meadow','jungle','lava','scrub'].map(b => [b, stampName('biome-' + b)]), sv), ctlRange(t('size'), opts.terrain, 'size', 10, 240, 1, sv));
+  if (tool === 'ruler') { const n = document.createElement('span'); n.className = 'note'; n.textContent = t('rulerHint'); ob.append(n); }
+  if (tool === 'pin') { const n = document.createElement('span'); n.className = 'note'; n.textContent = t('t_pin'); ob.append(n); }
 }
 function buildStampOpts(target) {
   const o = opts.stamp; const sv = () => { saveOpts(); };
@@ -487,6 +751,7 @@ function fontOptions() {
 
 // ---------------- stamp palette ----------------
 let curCat = opts.stamp.cat || 'mountains';
+let replaceKey = null;
 function buildStampPanel() {
   const cats = $('#stampCats'); cats.innerHTML = '';
   for (const c of CATEGORIES) { const b = document.createElement('button'); b.textContent = t('cat_' + c); b.classList.toggle('on', c === curCat); b.onclick = () => { curCat = c; opts.stamp.cat = c; saveOpts(); buildStampPanel(); }; cats.appendChild(b); }
@@ -573,12 +838,30 @@ function renderProps() {
     row(ctlRange(t('size'), it, 'size', 4, Math.round(Math.min(doc.width, doc.height) / 4), 1, upd), ctlColor(t('color'), it, 'color', upd));
     row(ctlCheck(t('bold'), it, 'bold', upd), ctlCheck(t('italic'), it, 'italic', upd), ctlCheck(t('halo'), it, 'halo', upd), ctlColor('', it, 'haloColor', upd));
     row(ctlRange(t('curve'), it, 'curve', -1, 1, 0.01, upd, x => Math.round(x * 100)), ctlRange(t('spacing'), it, 'spacing', -0.1, 0.6, 0.01, upd, x => Math.round(x * 100)));
+  } else if (it.type === 'path') {
+    const nm = document.createElement('input'); nm.type = 'text'; nm.value = it.name || ''; nm.placeholder = t('text'); nm.onkeydown = e => e.stopPropagation();
+    nm.oninput = () => { it.name = nm.value; upd(false); }; nm.onchange = () => upd(true); body.appendChild(nm);
+    row(ctlSelect(t('pathKind'), it, 'kind', PATH_KINDS.map(k => [k, t('k_' + k)]), (c) => { it.carve = it.kind === 'river'; upd(c); touchLand(); }));
+    row(ctlRange(t('size'), it, 'width', 1, 60, 0.5, (c) => { upd(c); touchLand(); }));
+    row(ctlCheck(t('labelAlong'), it, 'label', upd), ctlCheck(t('carve'), it, 'carve', (c) => { upd(c); touchLand(); }));
+    row(ctlButton(t('reverseLine'), () => { it.nodes.reverse(); upd(true); touchLand(); }));
+    const hint = document.createElement('p'); hint.className = 'note'; hint.textContent = t('nodeHint'); body.appendChild(hint);
+  } else if (it.type === 'region') {
+    const nm = document.createElement('input'); nm.type = 'text'; nm.value = it.name || ''; nm.placeholder = t('regionName'); nm.onkeydown = e => e.stopPropagation();
+    nm.oninput = () => { it.name = nm.value; upd(false); }; nm.onchange = () => upd(true); body.appendChild(nm);
+    row(ctlCheck(t('clipCoast'), it, 'clipToCoast', upd));
+  } else if (it.type === 'pin') {
+    const nm = document.createElement('input'); nm.type = 'text'; nm.value = it.name || ''; nm.onkeydown = e => e.stopPropagation();
+    nm.oninput = () => { it.name = nm.value; upd(false); }; nm.onchange = () => upd(true); body.appendChild(nm);
+    const wiki = document.createElement('input'); wiki.type = 'text'; wiki.value = it.wiki || ''; wiki.placeholder = 'wiki'; wiki.onkeydown = e => e.stopPropagation();
+    wiki.onchange = () => { it.wiki = wiki.value; upd(true); }; body.appendChild(wiki);
   } else if (it.type === 'stamp') {
     const nm = document.createElement('b'); nm.textContent = it.custom ? (doc.assets.stamps[it.custom]?.name || '') : stampName(it.key); row(nm);
     const sc = { v: 1 }; const w0 = it.w, h0 = it.h;
     if (!STAMP_MAP[it.key]?.frame) row(ctlRange(t('scale'), sc, 'v', 0.2, 3, 0.01, (c) => { it.w = r1(w0 * sc.v); it.h = r1(h0 * sc.v); upd(c); if (c) renderProps(); }, x => Math.round(x * 100) + '%'));
     row(ctlButton(t('flipH'), () => { it.flipX = !it.flipX; upd(true); }), ctlButton(t('flipV'), () => { it.flipY = !it.flipY; upd(true); }));
     if (!it.custom) { const ink = { ink: it.ink || PALETTES[doc.style].ink }; row(ctlColor(t('inkColor'), ink, 'ink', (c) => { it.ink = ink.ink; upd(c); }), ctlButton(t('resetInk'), () => { delete it.ink; upd(true); renderProps(); })); }
+    if (!it.custom && it.key) row(ctlButton(t('replaceStamp'), () => { replaceKey = it.key; $('#fileStamp').click(); }));
   }
   const rot = row(ctlRange(t('rot'), it, 'rot', -180, 180, 1, upd, x => x + '°'));
   if (it.opacity == null) it.opacity = 1;
@@ -604,7 +887,8 @@ function openCanvasDlg(mode) {
   $('#cvW').value = w; $('#cvH').value = h; $('#cvName').value = mode === 'new' ? t('untitled') : doc.title;
   const m = PRESETS.find(p => p[2] === w && p[3] === h); ps.value = m ? m[0] : 'custom';
   $('#cvStyleRow').style.display = mode === 'new' ? '' : 'none'; $('#cvNote').style.display = mode === 'new' ? 'none' : '';
-  $('#cvStyle').value = doc ? doc.style : 'ink';
+  const cvs = $('#cvStyle'); cvs.innerHTML = ''; for (const k of STYLE_KEYS) { const o = document.createElement('option'); o.value = k; o.textContent = styleName(k, getLang()); cvs.appendChild(o); }
+  cvs.value = doc ? doc.style : 'ink';
   d.showModal();
 }
 $('#cvPreset').onchange = () => { const p = PRESETS.find(p => p[0] === $('#cvPreset').value); if (p && p[2]) { $('#cvW').value = p[2]; $('#cvH').value = p[3]; } };
@@ -621,6 +905,7 @@ function resizeCanvas(w, h) {
     if (it.type === 'stamp' && STAMP_MAP[it.key]?.frame) { it.x = w / 2; it.y = h / 2; it.w = w; it.h = h; continue; }
     if (it.x != null) { it.x = r1(it.x + dx); it.y = r1(it.y + dy); }
     if (it.pts) it.pts = it.pts.map(p => { const q = p.slice(); q[0] = r1(p[0] + dx); q[1] = r1(p[1] + dy); return q; });
+    if (it.nodes) it.nodes = it.nodes.map(n => ({ ...n, x: r1(n.x + dx), y: r1(n.y + dy) }));
   }
   doc.width = w; doc.height = h; caches.clear(); paperCache = null; fitView(); updateStatusSize(); buildOptbar();
 }
@@ -643,27 +928,58 @@ $('#ppColorReset').onclick = () => { doc.paper.color = null; openPaperDlg(); req
 $('#ppReseed').onclick = () => { doc.paper.seed = Math.floor(Math.random() * 1e6); openPaperDlg(); requestDraw(); };
 $('#ppOk').onclick = () => { $('#dlgPaper').close(); pushHistory(); };
 // export
+function fillPrintSelect() {
+  const s = $('#exPrint'); if (!s || s.options.length) return;
+  for (const [k, n] of PRINTS) { const o = document.createElement('option'); o.value = k; o.textContent = n || t('canvas'); s.appendChild(o); }
+}
+function exportPixels() {
+  const dpi = +$('#exDpi').value; const pr = PRINTS.find(p => p[0] === $('#exPrint').value);
+  const bleed = Math.max(0, +$('#exBleed').value || 0);
+  if (dpi && pr && pr[2]) {
+    const land = doc.width >= doc.height;
+    const wmm = (land ? Math.max(pr[2], pr[3]) : Math.min(pr[2], pr[3])) + bleed * 2;
+    const hmm = (land ? Math.min(pr[2], pr[3]) : Math.max(pr[2], pr[3])) + bleed * 2;
+    return { w: Math.round(wmm / 25.4 * dpi), h: Math.round(hmm / 25.4 * dpi), wmm, hmm, bleed, dpi };
+  }
+  const s = +$('#exScale').value;
+  return { w: Math.round(doc.width * s), h: Math.round(doc.height * s), scale: s, bleed: 0 };
+}
 function updateExportInfo() {
-  const s = +$('#exScale').value; const f = $('#exFormat').value;
-  $('#exSize').textContent = `${Math.round(doc.width * s)} × ${Math.round(doc.height * s)} px`;
-  $('#exQRow').style.display = f === 'jpg' ? '' : 'none'; $('#exTRow').style.display = f === 'png' ? '' : 'none';
+  fillPrintSelect();
+  const px = exportPixels(); const f = $('#exFormat').value;
+  $('#exSize').textContent = `${px.w} × ${px.h} px`;
+  $('#exQRow').style.display = f === 'png' ? 'none' : ''; $('#exTRow').style.display = f === 'png' ? '' : 'none';
   $('#exQVal').textContent = Math.round(+$('#exQuality').value * 100);
 }
-['exScale', 'exFormat', 'exQuality'].forEach(id => $('#' + id).addEventListener('input', updateExportInfo));
+['exScale', 'exFormat', 'exQuality', 'exDpi', 'exPrint', 'exBleed'].forEach(id => $('#' + id) && $('#' + id).addEventListener('input', updateExportInfo));
 $('#exCancel').onclick = () => $('#dlgExport').close();
 $('#exGo').onclick = async () => {
-  const s = +$('#exScale').value, f = $('#exFormat').value, q = +$('#exQuality').value, tr = $('#exTransparent').checked && f === 'png';
-  $('#dlgExport').close(); await exportImage(f, s, q, tr);
+  const f = $('#exFormat').value, q = +$('#exQuality').value, tr = $('#exTransparent').checked && f === 'png';
+  const px = exportPixels();
+  $('#dlgExport').close(); await exportImage(f, px.scale || (px.w / doc.width), q, tr, px);
 };
-async function exportImage(format = 'png', scale = 1, quality = 0.92, transparent = false) {
-  const W = Math.round(doc.width * scale), H = Math.round(doc.height * scale);
-  if (W > 16000 || H > 16000 || W * H > 200e6) { toast(t('tooBig'), 4000); return null; }
+async function exportImage(format = 'png', scale = 1, quality = 0.92, transparent = false, px = null) {
+  const hidePins = $('#exHidePins') ? $('#exHidePins').checked : false;
+  const W = px ? px.w : Math.round(doc.width * scale), H = px ? px.h : Math.round(doc.height * scale);
+  if (W > 16000 || H > 16000 || W * H > 220e6) { toast(t('tooBig'), 4000); return null; }
   toast(t('exporting'), 60000); await new Promise(r => setTimeout(r, 30));
   await document.fonts.ready;
-  const bg = format === 'jpg' && PAPERS[doc.paper.type]?.none ? '#ffffff' : null;
-  const c = renderDocument(doc, scale, { transparent, background: bg });
-  const blob = await new Promise(r => c.toBlob(r, format === 'jpg' ? 'image/jpeg' : 'image/png', quality));
-  const name = safeName(doc.title) + (scale !== 1 ? `@${scale}x` : '') + (format === 'jpg' ? '.jpg' : '.png');
+  const bg = (format === 'jpg' || format === 'pdf') && PAPERS[doc.paper.type]?.none ? '#ffffff' : null;
+  const drawScale = W / doc.width;
+  let c = renderDocument(doc, drawScale, { transparent, background: bg, hidePins });
+  if (c.width !== W || c.height !== H) {
+    const out = document.createElement('canvas'); out.width = W; out.height = H; const g = out.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, W, H); g.drawImage(c, 0, 0, W, H); c = out;
+  }
+  let blob;
+  if (format === 'pdf') {
+    const jpg = await canvasJpeg(c, quality);
+    const wmm = px && px.wmm ? px.wmm : W / 300 * 25.4;
+    const hmm = px && px.hmm ? px.hmm : H / 300 * 25.4;
+    blob = jpegPdf(jpg, wmm, hmm);
+  } else blob = await new Promise(r => c.toBlob(r, format === 'jpg' ? 'image/jpeg' : 'image/png', quality));
+  const ext = format === 'jpg' ? '.jpg' : format === 'pdf' ? '.pdf' : '.png';
+  const name = safeName(doc.title) + ext;
   window.__lastExport = { size: blob.size, type: blob.type, w: W, h: H, name };
   downloadBlob(blob, name); toast(t('exported'));
   return blob;
@@ -684,11 +1000,10 @@ async function saveProject(as = false) {
 async function openProjectText(txt) {
   let o; try { o = JSON.parse(txt); } catch { toast(t('badFile'), 3000); return false; }
   if (!o || !Array.isArray(o.layers) || !o.width) { toast(t('badFile'), 3000); return false; }
-  o.assets = o.assets || { stamps: {}, fonts: {} }; o.assets.stamps = o.assets.stamps || {}; o.assets.fonts = o.assets.fonts || {};
-  o.paper = o.paper || { type: 'parchment', seed: 1 }; o.style = o.style || 'ink';
-  for (const l of o.layers) { l.id = l.id || uid(); l.items = l.items || []; for (const it of l.items) it.id = it.id || uid(); if (l.visible == null) l.visible = true; }
-  if (!o.layers.find(l => l.id === o.activeLayer)) o.activeLayer = o.layers[o.layers.length - 1]?.id;
-  setDoc(o); await loadAssets(); markAllDirty(); history = []; hIdx = -1; pushHistory(); return true;
+  migrateDoc(o);
+  setDoc(o); await loadAssets(); markAllDirty(); history = []; hIdx = -1; pushHistory();
+  if (o._migratedPaths) toast(t('migrated'), 5000);
+  return true;
 }
 $('#fileOpen').onchange = async (e) => { const f = e.target.files[0]; if (!f) return; const txt = await readFileAs(f); if (await openProjectText(txt)) fileHandle = null; e.target.value = ''; };
 async function openProject() {
@@ -697,7 +1012,17 @@ async function openProject() {
   }
   $('#fileOpen').click();
 }
-$('#fileStamp').onchange = async (e) => { await addCustomStamps([...e.target.files]); e.target.value = ''; };
+$('#fileStamp').onchange = async (e) => {
+  const files = [...e.target.files]; e.target.value = '';
+  if (replaceKey && files[0]) {
+    const f = files[0]; const data = await readFileAs(f, 'dataurl');
+    const img = new Image(); img.src = data; await img.decode().catch(() => { });
+    const id = uid(); doc.assets.stamps[id] = { name: f.name.replace(/\.[^.]+$/, ''), data, w: img.naturalWidth || 300, h: img.naturalHeight || 300 };
+    doc.assets.overrides = doc.assets.overrides || {}; doc.assets.overrides[replaceKey] = id;
+    imageCache.set(id, img); replaceKey = null; markAllDirty(); buildStampPanel(); pushHistory(); return;
+  }
+  await addCustomStamps(files);
+};
 $('#fileFont').onchange = async (e) => {
   const f = e.target.files[0]; if (!f) return; const fam = f.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
   const data = await readFileAs(f, 'dataurl'); doc.assets.fonts[fam] = data; await registerFont(fam, data);
@@ -710,8 +1035,8 @@ let toastT = null;
 function toast(msg, ms = 2200) { const el = $('#toast'); el.textContent = msg; el.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('show'), ms); }
 function status(msg) { $('#stMsg').textContent = msg; clearTimeout(status._t); status._t = setTimeout(() => ($('#stMsg').textContent = ''), 2500); }
 function updateStatusSize() { $('#stSize').textContent = `${doc.width} × ${doc.height} px`; }
-function applyToolColors(style) { const c = THEME_TOOL_COLORS[style]; opts.pen.color = c.pen; opts.water.color = c.water; opts.river.color = c.river; opts.road.color = c.road; opts.text.color = c.text; opts.text.haloColor = c.halo; saveOpts(); }
-function refreshAll() { $('#selStyle').value = doc.style; renderLayers(); renderProps(); buildStampPanel(); buildOptbar(); updateStatusSize(); requestDraw(); }
+function applyToolColors(style) { const c = THEME_TOOL_COLORS[style] || THEME_TOOL_COLORS.ink; opts.pen.color = c.pen; opts.water.color = c.water; opts.river.color = c.river; opts.road.color = c.road; opts.text.color = c.text; opts.text.haloColor = c.halo; saveOpts(); }
+function refreshAll() { renderLayers(); renderProps(); buildStampPanel(); buildOptbar(); updateStatusSize(); requestDraw(); scheduleThumbs(); }
 function setDoc(d) { doc = d; sel = null; caches.clear(); paperCache = null; refreshAll(); fitView(); }
 function applyLangUI() { applyI18n(); buildToolbar(); refreshAll(); $('#btnLang').textContent = getLang() === 'ru' ? 'RU · en' : 'EN · ru'; }
 
@@ -725,11 +1050,97 @@ $('#btnCanvas').onclick = () => openCanvasDlg('resize');
 $('#btnPaper').onclick = openPaperDlg;
 $('#btnHelp').onclick = () => info(t('help'), t('helpText') + '\n\n' + t('storage'));
 $('#btnLang').onclick = () => { setLang(getLang() === 'ru' ? 'en' : 'ru'); applyLangUI(); };
-$('#selStyle').onchange = () => {
-  doc.style = $('#selStyle').value;
-  if (confirm(t('applyTheme'))) { doc.paper.type = doc.style === 'pastel' ? 'cream' : 'parchment'; doc.paper.color = null; for (const l of doc.layers) delete l.land; applyToolColors(doc.style); }
+$('#btnStyle').onclick = () => { const p = $('#stylePop'); p.hidden = !p.hidden; if (!p.hidden) buildStylePop(); };
+$('#btnMapSettings').onclick = () => { const p = $('#mapPop'); p.hidden = !p.hidden; if (!p.hidden) buildMapPop(); };
+function applyStyle(key) {
+  doc.style = key;
+  applyStylePaper(doc, key);
+  for (const l of doc.layers) if (l.role === 'land') delete l.land;
+  applyToolColors(doc.style);
   caches.clear(); paperCache = null; refreshAll(); pushHistory();
-};
+  toast(t('rasterNote'), 5000);
+}
+let thumbT = null;
+function scheduleThumbs() { clearTimeout(thumbT); thumbT = setTimeout(() => { if (!$('#stylePop').hidden) buildStylePop(); }, 400); }
+function buildStylePop() {
+  const box = $('#stylePop'); box.innerHTML = '';
+  const h = document.createElement('h3'); h.textContent = t('stylePick'); box.appendChild(h);
+  const grid = document.createElement('div'); grid.className = 'styleGrid';
+  const scale = 180 / Math.max(doc.width, doc.height);
+  for (const key of STYLE_KEYS) {
+    const card = document.createElement('div'); card.className = 'styleCard'; card.classList.toggle('on', doc.style === key);
+    const thumbDoc = { ...doc, scale: { ...(doc.scale || {}), showBar: false }, pinsHidden: true };
+    const c = renderDocument(thumbDoc, scale, { style: key, hidePins: true });
+    card.appendChild(c);
+    const lab = document.createElement('span'); lab.textContent = styleName(key, getLang()); card.appendChild(lab);
+    card.onclick = () => { applyStyle(key); buildStylePop(); };
+    grid.appendChild(card);
+  }
+  box.appendChild(grid);
+  const note = document.createElement('p'); note.className = 'hintline'; note.textContent = t('rasterNote'); box.appendChild(note);
+}
+function buildMapPop() {
+  const box = $('#mapPop'); box.innerHTML = '';
+  doc.scale = doc.scale || defaultScale(); doc.travel = doc.travel || defaultTravel();
+  const h = document.createElement('h3'); h.textContent = t('mapSettings'); box.appendChild(h);
+  const tabs = document.createElement('div'); tabs.className = 'mapTabs';
+  for (const [id, key] of [['scale', 'tabScale'], ['path', 'tabPath']]) {
+    const b = document.createElement('button'); b.textContent = t(key); b.classList.toggle('on', mapTab === id); b.onclick = () => { mapTab = id; buildMapPop(); }; tabs.appendChild(b);
+  }
+  box.appendChild(tabs);
+  if (mapTab === 'scale') buildScaleTab(box); else buildPathTab(box);
+}
+function buildScaleTab(box) {
+  const sc = doc.scale;
+  const kmPer = kmPerPx();
+  const w = sc.widthKm || doc.width * kmPer;
+  const hgt = w * doc.height / doc.width;
+  const size = document.createElement('div'); size.textContent = t('mapSize') + ': ' + formatDistance(w, sc.unit) + ' × ' + formatDistance(hgt, sc.unit); box.appendChild(size);
+  const asp = document.createElement('div'); asp.className = 'aspects';
+  const aspects = [['3:2', 3 / 2], ['4:3', 4 / 3], ['16:9', 16 / 9], ['1:1', 1], ['2:3', 2 / 3], ['spread', 2], ['free', 0]];
+  for (const [id, ratio] of aspects) {
+    const b = document.createElement('button'); b.textContent = t('asp_' + id.replace(':', '')); b.classList.toggle('on', sc.aspect === id);
+    b.onclick = () => { sc.aspect = id; if (ratio) { const nh = Math.round(doc.width / ratio); resizeCanvas(doc.width, nh); } pushHistory(); buildMapPop(); };
+    asp.appendChild(b);
+  }
+  box.appendChild(asp);
+  const units = document.createElement('div'); units.className = 'aspects';
+  for (const u of ['km', 'mi', 'league', 'u']) { const b = document.createElement('button'); b.textContent = t('unit_' + u); b.classList.toggle('on', sc.unit === u); b.onclick = () => { sc.unit = u; buildMapPop(); requestDraw(); }; units.appendChild(b); }
+  box.appendChild(units);
+  const row = document.createElement('label'); row.textContent = t('widthKm');
+  const range = document.createElement('input'); range.type = 'range'; range.min = 20; range.max = 8000; range.step = 10; range.value = Math.round(w);
+  const num = document.createElement('input'); num.type = 'number'; num.value = Math.round(w);
+  const setW = (v) => { sc.widthKm = +v; sc.kmPerPx = sc.widthKm / doc.width; sc.calibrated = false; requestDraw(); };
+  range.oninput = () => { num.value = range.value; setW(range.value); };
+  num.onchange = () => { range.value = num.value; setW(num.value); buildMapPop(); };
+  row.append(range, num); box.appendChild(row);
+  const bar = document.createElement('label'); const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!sc.showBar; cb.onchange = () => { sc.showBar = cb.checked; requestDraw(); pushHistory(); }; bar.append(cb, document.createTextNode(t('showBar'))); box.appendChild(bar);
+  const hint = document.createElement('p'); hint.className = 'hintline'; hint.textContent = t('calibHint'); box.appendChild(hint);
+  const pa = document.createElement('button'); pa.textContent = t('pickA') + (sc.placeA ? ' ✓' : ''); pa.onclick = () => { calibPick = 'A'; toast(t('pickA')); }; 
+  const pb = document.createElement('button'); pb.textContent = t('pickB') + (sc.placeB ? ' ✓' : ''); pb.onclick = () => { calibPick = 'B'; toast(t('pickB')); };
+  box.append(pa, pb);
+  const dist = document.createElement('input'); dist.type = 'number'; dist.value = sc.distanceKm || 65; dist.onchange = () => { sc.distanceKm = +dist.value || 65; };
+  const dl = document.createElement('label'); dl.append(t('distKm'), dist); box.appendChild(dl);
+  const go = document.createElement('button'); go.className = 'accent'; go.textContent = t('applyCalib');
+  go.onclick = () => {
+    if (!sc.placeA || !sc.placeB) { toast(t('calibHint'), 4000); return; }
+    const px = Math.hypot(sc.placeB.x - sc.placeA.x, sc.placeB.y - sc.placeA.y) || 1;
+    const km = sc.distanceKm || 65;
+    sc.kmPerPx = km / px; sc.widthKm = sc.kmPerPx * doc.width; sc.calibrated = true; pushHistory(); buildMapPop(); requestDraw();
+  };
+  box.appendChild(go);
+}
+function buildPathTab(box) {
+  const tr = doc.travel;
+  for (const [k, key] of [['foot', 'travelFoot'], ['horse', 'travelHorse'], ['cart', 'travelCart'], ['ship', 'travelShip']]) {
+    const lab = document.createElement('label'); lab.textContent = t(key);
+    const inp = document.createElement('input'); inp.type = 'number'; inp.value = tr[k]; inp.onchange = () => { tr[k] = +inp.value || tr[k]; pushHistory(); };
+    lab.appendChild(inp); box.appendChild(lab);
+  }
+  const tempo = document.createElement('label'); tempo.textContent = t('tempo');
+  const ts = document.createElement('input'); ts.type = 'range'; ts.min = 0.75; ts.max = 1.3; ts.step = 0.05; ts.value = tr.tempo || 1; ts.onchange = () => { tr.tempo = +ts.value; };
+  tempo.appendChild(ts); box.appendChild(tempo);
+}
 $('#lyAdd').onclick = () => { const l = makeLayer(`${t('layer')} ${doc.layers.length + 1}`, null); const i = doc.layers.indexOf(activeLayer()); doc.layers.splice(i + 1, 0, l); doc.activeLayer = l.id; renderLayers(); pushHistory(); };
 $('#lyDup').onclick = () => { const a = activeLayer(); const l = JSON.parse(JSON.stringify(a)); l.id = uid(); l.name = a.name + ' +'; l.role = null; l.items.forEach(i => (i.id = uid())); doc.layers.splice(doc.layers.indexOf(a) + 1, 0, l); doc.activeLayer = l.id; renderLayers(); requestDraw(); pushHistory(); };
 $('#lyDel').onclick = () => { if (doc.layers.length <= 1) return; const a = activeLayer(); if (a.items.length && !confirm(t('delLayer') + ' «' + a.name + '»?')) return; const i = doc.layers.indexOf(a); doc.layers.splice(i, 1); caches.delete(a.id); doc.activeLayer = doc.layers[Math.max(0, i - 1)].id; sel = null; renderLayers(); renderProps(); requestDraw(); pushHistory(); };
@@ -749,7 +1160,14 @@ window.addEventListener('keydown', (e) => {
   if (mod && k === 'e') { e.preventDefault(); $('#btnExport').click(); return; }
   if (mod) return;
   if (e.code === 'Space') { spaceDown = true; view$.style.cursor = 'grab'; e.preventDefault(); return; }
-  if (k === 'delete' || k === 'backspace') { deleteSelected(); return; }
+  if (e.key === 'Enter') { if (draft) { commitDraft(); return; } if (tool === 'ruler') { rulerPts = []; requestDraw(); return; } }
+  if (e.key === 'Escape') { if (draft) { cancelDraft(); return; } select(null, null); $('#stylePop').hidden = true; $('#mapPop').hidden = true; return; }
+  if (k === 'delete' || k === 'backspace') {
+    if (draft && draft.nodes.length) { draft.nodes.pop(); requestDraw(); return; }
+    const it = sel && findItem(sel.itemId);
+    if (it && it.type === 'path' && nodeSel >= 0 && it.nodes.length > 2) { it.nodes.splice(nodeSel, 1); nodeSel = -1; markDirty(findItemLayer(it.id)); touchLand(); pushHistory(); return; }
+    deleteSelected(); return;
+  }
   const map = { v: 'select', h: 'hand', p: 'pen', b: 'pen', l: 'land', w: 'water', e: 'eraser', r: 'river', d: 'road', s: 'stamp', t: 'text' };
   if (map[k]) { setTool(map[k]); return; }
   if (k === '[' || k === ']') { const o = opts[tool]; if (o && o.size != null && tool !== 'stamp') { const key = tool === 'river' && o.mode === 'channel' ? 'chSize' : 'size'; o[key] = Math.max(1, Math.round(o[key] * (k === ']' ? 1.2 : 1 / 1.2))); saveOpts(); buildOptbar(); requestDraw(); } return; }
@@ -848,7 +1266,7 @@ boot();
 
 // test / automation hook
 window.__fmap = {
-  get doc() { return doc; }, setTool, select, undo, redo, exportImage, serialize, openProjectText, view, fitView, toDoc, toScreen,
+  get doc() { return doc; }, setTool, select, undo, redo, exportImage, serialize, openProjectText, view, fitView, toDoc, toScreen, applyStyle, commitDraft,
   layers: () => doc.layers.map(l => ({ name: l.name, items: l.items.length, visible: l.visible, locked: l.locked })),
   history: () => ({ idx: hIdx, len: history.length }), get opts() { return opts; }
 };

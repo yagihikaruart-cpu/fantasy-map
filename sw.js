@@ -1,5 +1,5 @@
 // Service worker: precaches the whole app so it works fully offline.
-const VERSION = 'fmap-46aede744b';
+const VERSION = 'fmap-43eaf8269f';
 const ASSETS = [
   './',
   './index.html',
@@ -8,10 +8,14 @@ const ASSETS = [
   './css/fonts.css',
   './js/app.js',
   './js/i18n.js',
+  './js/migrate.js',
   './js/paper.js',
+  './js/paths.js',
+  './js/pdf.js',
   './js/render.js',
   './js/stamps.js',
   './js/store.js',
+  './js/styles.js',
   './js/utils.js',
   './fonts/BadScript.woff2',
   './fonts/Cinzel.woff2',

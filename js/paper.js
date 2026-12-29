@@ -9,6 +9,8 @@ export const PAPERS = {
   mint:      { base: '#eaf1e2', blot: [170, 200, 170], blotA: 0.16, vign: [140, 170, 140], vignA: 0.20, fibers: 0.04, stains: 0, grain: 0.04 },
   linen:     { base: '#efe7d3', blot: [190, 170, 130], blotA: 0.10, vign: [150, 125, 85], vignA: 0.18, fibers: 0.02, stains: 0, grain: 0.05, weave: true },
   white:     { base: '#fbfaf5', blot: [200, 195, 185], blotA: 0.04, vign: [0, 0, 0], vignA: 0, fibers: 0.02, stains: 0, grain: 0.03 },
+  night:     { base: '#152033', blot: [40, 58, 92], blotA: 0.28, vign: [6, 10, 22], vignA: 0.55, fibers: 0.04, stains: 0, grain: 0.06 },
+  journal:   { base: '#f3ead6', blot: [170, 140, 90], blotA: 0.12, vign: [140, 110, 70], vignA: 0.18, fibers: 0.06, stains: 1, grain: 0.05, weave: true },
   none:      { none: true }
 };
 export const PAPER_KEYS = Object.keys(PAPERS);

@@ -18,7 +18,7 @@ input[type=color]{width:30px;height:24px;border:1px solid var(--line);border-rad
 #topbar label{display:flex;gap:5px;align-items:center;color:var(--muted)}
 .spacer{flex:1}
 #main{display:flex;height:calc(100% - 46px)}
-#toolbar{width:50px;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding:6px 0;gap:4px;overflow-y:auto}
+#toolbar{width:52px;background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding:6px 0;gap:4px;overflow-y:auto}
 #toolbar button{width:38px;height:38px;padding:0;display:grid;place-items:center}
 #toolbar button svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 #toolbar hr{width:30px;border:0;border-top:1px solid var(--line);margin:3px 0}
@@ -74,3 +74,20 @@ dialog .row{margin:6px 0}
 #updateBar{position:fixed;left:50%;top:56px;transform:translateX(-50%);background:#3b3324;border:1px solid var(--accent);color:var(--text);padding:8px 12px;border-radius:8px;display:flex;gap:8px;align-items:center;z-index:20;box-shadow:0 4px 18px #000a}
 #updateBar[hidden]{display:none}
 #btnResetTools{border-color:#8a6a3a}
+#stylePop,#mapPop,#toolPop{position:fixed;z-index:12;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 10px 28px #0008;padding:10px;max-height:calc(100vh - 70px);overflow:auto}
+#stylePop{top:54px;left:50%;transform:translateX(-50%);width:min(920px,92vw)}
+#mapPop{top:54px;right:64px;width:320px}
+#toolPop{right:60px;width:240px}
+#stylePop h3,#mapPop h3,#toolPop h3{margin:0 0 8px;font:700 13px "Cinzel",serif;color:var(--accent2)}
+.styleGrid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.styleCard{border:2px solid var(--line);border-radius:8px;padding:4px;cursor:pointer;background:#1c1a18;text-align:center}
+.styleCard canvas{display:block;width:100%;height:78px;object-fit:cover;border-radius:4px;background:#111}
+.styleCard span{display:block;font-size:12px;margin-top:4px;color:var(--text)}
+.styleCard.on{border-color:var(--accent2)}
+.mapTabs{display:flex;gap:4px;margin-bottom:8px}
+.mapTabs button{flex:1}
+.mapPop label,.mapPop .row{display:flex;align-items:center;gap:6px;margin:6px 0;flex-wrap:wrap}
+.aspects{display:flex;flex-wrap:wrap;gap:4px}
+.aspects button{font-size:12px;padding:3px 7px}
+#toolbar button.exportish{margin-top:auto;background:#6b5124;border-color:var(--accent)}
+.hintline{color:var(--muted);font-size:12px;margin:4px 0 0}
