@@ -52,7 +52,8 @@ export const STR = {
     migrated: 'Старые реки и дороги превращены в редактируемые линии.',
     rasterNote: 'Мазки пера, ластик и заливка суши хранятся как рисунок и при смене стиля сохраняют свой цвет. Штампы, берег, реки и дороги перерисовываются стилем.',
     stylePick: 'Стиль карты',
-    customEmpty: 'Загрузите свои PNG или SVG — они сохранятся в проекте.', fonts: 'Шрифты', storage: 'Проект хранится в браузере и в файле .fmap.json',
+    customEmpty: 'Загрузите свои PNG или SVG — они сохранятся в проекте.',
+    addOwn: 'Добавить своё', ownMark: 'своё', stampMenu: 'Меню штампа', renameStamp: 'Переименовать', deleteStamp: 'Удалить', confirmDeleteStamp: 'Удалить этот свой штамп? На карте он тоже пропадёт.', fonts: 'Шрифты', storage: 'Проект хранится в браузере и в файле .fmap.json',
   },
   en: {
     drawsOn: 'Draws on layer', resetTools: 'Reset tool settings', resetToolsTitle: 'Restore brush sizes, colours and tool modes to defaults. The map is not deleted.', resetDone: 'Tool settings reset. The map was not changed.',
@@ -107,7 +108,8 @@ export const STR = {
     migrated: 'Old rivers and roads were turned into editable lines.',
     rasterNote: 'Pen strokes, eraser marks and land paint keep their own colour when the style changes. Stamps, coast, rivers and roads are redrawn by the style.',
     stylePick: 'Map style',
-    customEmpty: 'Upload your own PNG or SVG — they are saved inside the project.', fonts: 'Fonts', storage: 'Project is kept in the browser and in a .fmap.json file',
+    customEmpty: 'Upload your own PNG or SVG — they are saved inside the project.',
+    addOwn: 'Add your own', ownMark: 'own', stampMenu: 'Stamp menu', renameStamp: 'Rename', deleteStamp: 'Delete', confirmDeleteStamp: 'Delete this stamp? It will also disappear from the map.', fonts: 'Fonts', storage: 'Project is kept in the browser and in a .fmap.json file',
   }
 };
 export const STAMP_NAMES = {

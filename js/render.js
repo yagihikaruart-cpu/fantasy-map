@@ -221,7 +221,14 @@ export function drawStamp(ctx, it, style, doc) {
   const override = !it.custom && it.key && doc && doc.assets && doc.assets.overrides && doc.assets.overrides[it.key];
   if (it.custom || override) {
     const img = imageCache.get(it.custom || override);
-    if (img && img.complete) ctx.drawImage(img, -it.w / 2, -it.h / 2, it.w, it.h);
+    if (img && img.complete) {
+      if (it.ink) {
+        const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(it.w)); c.height = Math.max(1, Math.ceil(it.h));
+        const g = c.getContext('2d'); g.drawImage(img, 0, 0, c.width, c.height);
+        g.globalCompositeOperation = 'source-in'; g.fillStyle = it.ink; g.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(c, -it.w / 2, -it.h / 2, it.w, it.h);
+      } else ctx.drawImage(img, -it.w / 2, -it.h / 2, it.w, it.h);
+    }
   } else drawStampShape(ctx, it.key, it.w, it.h, style, it.seed, it.ink);
   ctx.restore();
 }

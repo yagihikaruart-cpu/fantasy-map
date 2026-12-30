@@ -97,6 +97,7 @@ function restoreSnap(s) {
   const o = JSON.parse(s); Object.assign(doc, o);
   if (sel && !findItem(sel.itemId)) sel = null;
   caches.clear(); paperCache = null; refreshAll(); scheduleAutosave();
+  loadAssets().then(() => { markAllDirty(); persistStampLibrary(); });
 }
 function undo() { if (hIdx > 0) { hIdx--; restoreSnap(history[hIdx]); updateUndoButtons(); } }
 function redo() { if (hIdx < history.length - 1) { hIdx++; restoreSnap(history[hIdx]); updateUndoButtons(); } }
@@ -455,7 +456,8 @@ function liveStrokeRender() {
 function scatterAt(x, y) {
   const o = opts.stamp; const layer = layerById(live.layerId);
   const baseKey = o.key; const def = STAMP_MAP[baseKey];
-  const w = def ? def.w * unit() * o.size : 120 * unit() * o.size;
+  const custom = baseKey.startsWith('custom:') ? doc.assets.stamps[baseKey.slice(7)] : null;
+  const w = def ? def.w * unit() * o.size : custom ? Math.max(custom.w, custom.h) * 0.35 * o.size : 120 * unit() * o.size;
   const spacing = w * (1.25 - o.density * 0.95);
   const d = Math.hypot(x - live.last[0], y - live.last[1]); live.acc += d; live.last = [x, y];
   if (live.acc < spacing) return; live.acc = 0;
@@ -856,23 +858,34 @@ function fontOptions() {
 // ---------------- stamp palette ----------------
 let curCat = opts.stamp.cat || 'mountains';
 let replaceKey = null;
+function customIdsFor(cat) {
+  return Object.keys(doc.assets.stamps || {}).filter(id => cat === 'custom' || (doc.assets.stamps[id].cat || 'custom') === cat);
+}
+function addCustomTile(grid, id) {
+  const a = doc.assets.stamps[id]; if (!a) return;
+  const d = document.createElement('div'); d.className = 'st custom'; d.title = a.name; d.dataset.custom = id;
+  const key = 'custom:' + id;
+  d.classList.toggle('on', opts.stamp.key === key);
+  const img = document.createElement('img'); img.src = a.data; d.appendChild(img);
+  const mark = document.createElement('span'); mark.className = 'mine'; mark.textContent = t('ownMark'); d.appendChild(mark);
+  const menu = document.createElement('button'); menu.className = 'x'; menu.textContent = '⋯'; menu.title = t('stampMenu');
+  menu.onclick = (ev) => { ev.stopPropagation(); openStampMenu(id, menu); };
+  d.appendChild(menu);
+  d.onclick = () => { opts.stamp.key = key; saveOpts(); setTool('stamp'); buildStampPanel(); };
+  d.oncontextmenu = (ev) => { ev.preventDefault(); openStampMenu(id, d); };
+  grid.appendChild(d);
+}
+function addPlusTile(grid) {
+  const d = document.createElement('div'); d.className = 'st add'; d.title = t('addOwn');
+  d.innerHTML = '<b>+</b><span>' + t('addOwn') + '</span>';
+  d.onclick = () => { uploadCat = curCat; $('#fileStamp').click(); };
+  grid.appendChild(d);
+}
 function buildStampPanel() {
   const cats = $('#stampCats'); cats.innerHTML = '';
   for (const c of CATEGORIES) { const b = document.createElement('button'); b.textContent = t('cat_' + c); b.classList.toggle('on', c === curCat); b.onclick = () => { curCat = c; opts.stamp.cat = c; saveOpts(); buildStampPanel(); }; cats.appendChild(b); }
   const grid = $('#stampGrid'); grid.innerHTML = '';
-  if (curCat === 'custom') {
-    const ids = Object.keys(doc.assets.stamps || {});
-    const up = document.createElement('button'); up.textContent = t('upload'); up.style.gridColumn = '1/-1'; up.onclick = () => $('#fileStamp').click(); grid.appendChild(up);
-    if (!ids.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = t('customEmpty'); grid.appendChild(e); }
-    for (const id of ids) {
-      const a = doc.assets.stamps[id]; const d = document.createElement('div'); d.className = 'st'; d.title = a.name; const key = 'custom:' + id;
-      d.classList.toggle('on', opts.stamp.key === key);
-      const img = document.createElement('img'); img.src = a.data; d.appendChild(img);
-      const x = document.createElement('button'); x.className = 'x'; x.textContent = '×'; x.onclick = (ev) => { ev.stopPropagation(); removeCustomStamp(id); }; d.appendChild(x);
-      d.onclick = () => { opts.stamp.key = key; saveOpts(); setTool('stamp'); buildStampPanel(); };
-      grid.appendChild(d);
-    }
-  } else {
+  if (curCat !== 'custom') {
     for (const s of STAMPS.filter(s => s.cat === curCat)) {
       const d = document.createElement('div'); d.className = 'st'; d.title = stampName(s.key); d.dataset.key = s.key;
       d.classList.toggle('on', opts.stamp.key === s.key);
@@ -881,23 +894,59 @@ function buildStampPanel() {
       grid.appendChild(d);
     }
   }
+  for (const id of customIdsFor(curCat)) addCustomTile(grid, id);
+  addPlusTile(grid);
+  bindStampDrop(grid);
   buildStampOpts();
 }
-async function addCustomStamps(files) {
+let uploadCat = 'custom';
+function bindStampDrop(grid) {
+  grid.ondragover = (e) => { e.preventDefault(); grid.classList.add('drop'); };
+  grid.ondragleave = () => grid.classList.remove('drop');
+  grid.ondrop = async (e) => {
+    e.preventDefault(); grid.classList.remove('drop');
+    const files = [...(e.dataTransfer?.files || [])].filter(f => /image\/(png|svg\+xml|webp|jpeg)/.test(f.type) || /\.(png|svg|webp|jpe?g)$/i.test(f.name));
+    if (files.length) await addCustomStamps(files, curCat);
+  };
+}
+async function persistStampLibrary() {
+  await store.saveStampLibrary(doc.assets.stamps || {});
+}
+async function mergeStampLibrary() {
+  const lib = await store.loadStampLibrary();
+  if (!lib) return;
+  doc.assets.stamps = doc.assets.stamps || {};
+  for (const [id, a] of Object.entries(lib)) if (!doc.assets.stamps[id]) doc.assets.stamps[id] = a;
+}
+async function addCustomStamps(files, cat = uploadCat || curCat) {
   for (const f of files) {
     const data = await readFileAs(f, 'dataurl');
     const img = new Image(); img.src = data; await img.decode().catch(() => { });
     let w = img.naturalWidth || 300, h = img.naturalHeight || 300;
-    const id = uid(); doc.assets.stamps[id] = { name: f.name.replace(/\.[^.]+$/, ''), data, w, h }; imageCache.set(id, img);
+    const id = uid(); doc.assets.stamps[id] = { name: f.name.replace(/\.[^.]+$/, ''), data, w, h, cat: cat || 'custom' }; imageCache.set(id, img);
     opts.stamp.key = 'custom:' + id;
   }
-  curCat = 'custom'; buildStampPanel(); setTool('stamp'); scheduleAutosave();
+  if (cat) curCat = cat;
+  buildStampPanel(); setTool('stamp'); pushHistory(); persistStampLibrary();
+}
+function openStampMenu(id, anchor) {
+  document.querySelectorAll('.stampMenu').forEach(n => n.remove());
+  const menu = document.createElement('div'); menu.className = 'stampMenu';
+  const rename = document.createElement('button'); rename.textContent = t('renameStamp');
+  rename.onclick = () => { menu.remove(); const name = prompt(t('renameStamp'), doc.assets.stamps[id]?.name || ''); if (name && name.trim()) { doc.assets.stamps[id].name = name.trim(); buildStampPanel(); scheduleAutosave(); persistStampLibrary(); } };
+  const del = document.createElement('button'); del.textContent = t('deleteStamp');
+  del.onclick = () => { menu.remove(); removeCustomStamp(id); };
+  menu.append(rename, del);
+  document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  menu.style.left = Math.min(r.left, window.innerWidth - 160) + 'px';
+  menu.style.top = (r.bottom + 4) + 'px';
+  setTimeout(() => document.addEventListener('pointerdown', function close(ev) { if (!menu.contains(ev.target)) { menu.remove(); document.removeEventListener('pointerdown', close); } }), 0);
 }
 function removeCustomStamp(id) {
-  const used = doc.layers.some(l => l.items.some(i => i.custom === id));
-  if (used && !confirm('?')) return;
+  if (!confirm(t('confirmDeleteStamp'))) return;
   for (const l of doc.layers) { const n = l.items.length; l.items = l.items.filter(i => i.custom !== id); if (l.items.length !== n) markDirty(l); }
-  delete doc.assets.stamps[id]; imageCache.delete(id); buildStampPanel(); pushHistory();
+  delete doc.assets.stamps[id]; imageCache.delete(id); buildStampPanel(); pushHistory(); persistStampLibrary();
 }
 async function loadAssets() {
   const ps = [];
@@ -976,7 +1025,7 @@ function renderProps() {
     const sc = { v: 1 }; const w0 = it.w, h0 = it.h;
     if (!STAMP_MAP[it.key]?.frame) row(ctlRange(t('scale'), sc, 'v', 0.2, 3, 0.01, (c) => { it.w = r1(w0 * sc.v); it.h = r1(h0 * sc.v); upd(c); if (c) renderProps(); }, x => Math.round(x * 100) + '%'));
     row(ctlButton(t('flipH'), () => { it.flipX = !it.flipX; upd(true); }), ctlButton(t('flipV'), () => { it.flipY = !it.flipY; upd(true); }));
-    if (!it.custom) { const ink = { ink: it.ink || PALETTES[doc.style].ink }; row(ctlColor(t('inkColor'), ink, 'ink', (c) => { it.ink = ink.ink; upd(c); }), ctlButton(t('resetInk'), () => { delete it.ink; upd(true); renderProps(); })); }
+    { const ink = { ink: it.ink || PALETTES[doc.style].ink }; row(ctlColor(t('inkColor'), ink, 'ink', (c) => { it.ink = ink.ink; upd(c); }), ctlButton(t('resetInk'), () => { delete it.ink; upd(true); renderProps(); })); }
     if (!it.custom && it.key) row(ctlButton(t('replaceStamp'), () => { replaceKey = it.key; $('#fileStamp').click(); }));
   }
   const rot = row(ctlRange(t('rot'), it, 'rot', -180, 180, 1, upd, x => x + '°'));
@@ -1009,10 +1058,10 @@ function openCanvasDlg(mode) {
 }
 $('#cvPreset').onchange = () => { const p = PRESETS.find(p => p[0] === $('#cvPreset').value); if (p && p[2]) { $('#cvW').value = p[2]; $('#cvH').value = p[3]; } };
 $('#cvCancel').onclick = () => $('#dlgCanvas').close();
-$('#cvOk').onclick = () => {
+$('#cvOk').onclick = async () => {
   const w = clamp(Math.round(+$('#cvW').value || 3508), 200, 12000), h = clamp(Math.round(+$('#cvH').value || 2480), 200, 12000);
   $('#dlgCanvas').close();
-  if (canvasMode === 'new') { const st = $('#cvStyle').value; setDoc(newDoc(w, h, st, $('#cvName').value.trim() || t('untitled'))); applyToolColors(st); fileHandle = null; pushHistory(); }
+  if (canvasMode === 'new') { const st = $('#cvStyle').value; setDoc(newDoc(w, h, st, $('#cvName').value.trim() || t('untitled'))); await mergeStampLibrary(); await loadAssets(); applyToolColors(st); fileHandle = null; pushHistory(); buildStampPanel(); }
   else { resizeCanvas(w, h); doc.title = $('#cvName').value.trim() || doc.title; pushHistory(); }
 };
 function resizeCanvas(w, h) {
@@ -1128,7 +1177,7 @@ async function openProjectText(txt) {
   let o; try { o = JSON.parse(txt); } catch { toast(t('badFile'), 3000); return false; }
   if (!o || !Array.isArray(o.layers) || !o.width) { toast(t('badFile'), 3000); return false; }
   migrateDoc(o);
-  setDoc(o); await loadAssets(); markAllDirty(); history = []; hIdx = -1; pushHistory();
+  setDoc(o); await mergeStampLibrary(); await loadAssets(); markAllDirty(); history = []; hIdx = -1; pushHistory(); persistStampLibrary(); buildStampPanel();
   if (o._migratedPaths) toast(t('migrated'), 5000);
   return true;
 }
@@ -1146,9 +1195,9 @@ $('#fileStamp').onchange = async (e) => {
     const img = new Image(); img.src = data; await img.decode().catch(() => { });
     const id = uid(); doc.assets.stamps[id] = { name: f.name.replace(/\.[^.]+$/, ''), data, w: img.naturalWidth || 300, h: img.naturalHeight || 300 };
     doc.assets.overrides = doc.assets.overrides || {}; doc.assets.overrides[replaceKey] = id;
-    imageCache.set(id, img); replaceKey = null; markAllDirty(); buildStampPanel(); pushHistory(); return;
+    imageCache.set(id, img); replaceKey = null; markAllDirty(); buildStampPanel(); pushHistory(); persistStampLibrary(); return;
   }
-  await addCustomStamps(files);
+  await addCustomStamps(files, uploadCat || curCat);
 };
 $('#fileFont').onchange = async (e) => {
   const f = e.target.files[0]; if (!f) return; const fam = f.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
@@ -1395,7 +1444,7 @@ async function boot() {
     if (saved && !new URLSearchParams(location.search).has('fresh')) restored = await openProjectText(saved);
     if (restored) toast(t('restored'));
   } catch (e) { console.warn(e); }
-  if (!restored) { setDoc(newDoc()); history = []; hIdx = -1; pushHistory(); }
+  if (!restored) { setDoc(newDoc()); await mergeStampLibrary(); await loadAssets(); history = []; hIdx = -1; pushHistory(); buildStampPanel(); }
   applyLangUI(); setTool(tool); fitView();
   new ResizeObserver(resizeView).observe($('#stage'));
 }
