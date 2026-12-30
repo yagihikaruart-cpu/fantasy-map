@@ -60,6 +60,67 @@ let paperCache = null;
 const $ = (s) => document.querySelector(s);
 const view$ = $('#view'); const vctx = view$.getContext('2d');
 
+// ---------------- interface scale (chrome only; the map canvas stays 1:1) ----------------
+const UI_MIN = 0.75, UI_MAX = 2;
+let uiScale = 1;
+function suggestedUiScale() {
+  const w = window.screen?.width || window.innerWidth || 1280;
+  const dpr = window.devicePixelRatio || 1;
+  if (w >= 2800 || (dpr >= 2 && w >= 1600)) return 1.5;
+  if (w >= 2200 || dpr >= 1.75) return 1.25;
+  return 1;
+}
+function snapUiScale(v) {
+  const n = Math.round(Number(v) * 20) / 20; // 5% grid, then the controls step by about 10%
+  return clamp(n, UI_MIN, UI_MAX);
+}
+function readUiScale() {
+  const saved = localStorage.getItem('fmap-ui-scale');
+  if (saved != null && saved !== '') return snapUiScale(saved);
+  return snapUiScale(suggestedUiScale());
+}
+function applyUiScale() {
+  document.documentElement.style.setProperty('--ui', String(uiScale));
+  const top = $('#topbar').getBoundingClientRect().height;
+  const s = uiScale || 1;
+  for (const id of ['stylePop', 'mapPop']) $('#' + id).style.top = ((top + 8) / s) + 'px';
+  $('#updateBar').style.top = ((top + 10) / s) + 'px';
+  resizeView();
+  if (!$('#mapPop').hidden) syncUiScaleControls();
+}
+function setUiScale(v, announce = true) {
+  uiScale = snapUiScale(v);
+  localStorage.setItem('fmap-ui-scale', String(uiScale));
+  applyUiScale();
+  if (announce) toast(t('uiScaleToast').replace('%s', String(Math.round(uiScale * 100))));
+}
+function bumpUiScale(dir) {
+  const pct = Math.round(uiScale * 100);
+  let next = dir > 0 ? (pct < 80 ? 80 : pct + 10) : (pct <= 80 ? 75 : pct - 10);
+  setUiScale(next / 100);
+}
+let uiWheelAcc = 0;
+function stepUiFromWheel(e) {
+  uiWheelAcc += e.deltaY;
+  if (Math.abs(uiWheelAcc) < 40) return;
+  bumpUiScale(uiWheelAcc < 0 ? 1 : -1);
+  uiWheelAcc = 0;
+}
+function placeFixed(el, x, y) {
+  // CSS zoom scales the coordinate space of the fixed element, so convert viewport pixels back.
+  const s = uiScale || 1;
+  el.style.left = (x / s) + 'px';
+  el.style.top = (y / s) + 'px';
+}
+function syncUiScaleControls() {
+  const range = $('#uiScaleRange'), val = $('#uiScaleVal');
+  if (!range) return;
+  range.value = String(Math.round(uiScale * 100));
+  if (val) val.textContent = Math.round(uiScale * 100) + '%';
+}
+uiScale = readUiScale();
+document.documentElement.style.setProperty('--ui', String(uiScale));
+
 // ---------------- document ----------------
 function makeLayer(name, role) { return { id: uid(), name, role, visible: true, locked: false, opacity: 1, items: [] }; }
 function newDoc(w = 3508, h = 2480, style = 'ink', title) {
@@ -323,8 +384,15 @@ view$.addEventListener('pointercancel', onUp);
 view$.addEventListener('pointerleave', () => { hover = null; requestDraw(); });
 view$.addEventListener('wheel', (e) => {
   e.preventDefault(); const r = view$.getBoundingClientRect(); const sx = e.clientX - r.left, sy = e.clientY - r.top;
+  if (e.ctrlKey && e.shiftKey) { e.stopPropagation(); stepUiFromWheel(e); return; }
   if (e.ctrlKey || !e.shiftKey) { const f = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)); zoomAt(sx, sy, f); }
   else { view.ox -= e.deltaX || e.deltaY; requestDraw(); }
+}, { passive: false });
+window.addEventListener('wheel', (e) => {
+  if (!e.ctrlKey) return;
+  if (e.target === view$ || e.target === $('#stage')) return; // the canvas handler zooms the map, or scales the UI with Ctrl+Shift
+  e.preventDefault();
+  stepUiFromWheel(e);
 }, { passive: false });
 view$.addEventListener('contextmenu', e => e.preventDefault());
 view$.addEventListener('dblclick', (e) => {
@@ -700,7 +768,7 @@ function updateRegionTip(x, y) {
   tip.textContent = region.name + (region.note ? ' — ' + region.note : '');
   const [sx, sy] = toScreen(x, y);
   const r = view$.getBoundingClientRect();
-  tip.style.left = (r.left + sx + 14) + 'px'; tip.style.top = (r.top + sy + 14) + 'px';
+  placeFixed(tip, r.left + sx + 14, r.top + sy + 14);
 }
 function cancelDraft() { draft = null; requestDraw(); }
 function addRulerPoint(x, y, along) {
@@ -939,8 +1007,7 @@ function openStampMenu(id, anchor) {
   menu.append(rename, del);
   document.body.appendChild(menu);
   const r = anchor.getBoundingClientRect();
-  menu.style.left = Math.min(r.left, window.innerWidth - 160) + 'px';
-  menu.style.top = (r.bottom + 4) + 'px';
+  placeFixed(menu, Math.min(r.left, window.innerWidth - 160 * uiScale), r.bottom + 4);
   setTimeout(() => document.addEventListener('pointerdown', function close(ev) { if (!menu.contains(ev.target)) { menu.remove(); document.removeEventListener('pointerdown', close); } }), 0);
 }
 function removeCustomStamp(id) {
@@ -1259,6 +1326,16 @@ function buildMapPop() {
   const box = $('#mapPop'); box.innerHTML = '';
   doc.scale = doc.scale || defaultScale(); doc.travel = doc.travel || defaultTravel();
   const h = document.createElement('h3'); h.textContent = t('mapSettings'); box.appendChild(h);
+  const uiRow = document.createElement('div'); uiRow.className = 'uiScaleRow';
+  const uiLab = document.createElement('span'); uiLab.textContent = t('uiScale');
+  const uiRange = document.createElement('input'); uiRange.type = 'range'; uiRange.id = 'uiScaleRange'; uiRange.min = 75; uiRange.max = 200; uiRange.step = 5; uiRange.value = String(Math.round(uiScale * 100));
+  const uiVal = document.createElement('b'); uiVal.id = 'uiScaleVal'; uiVal.textContent = Math.round(uiScale * 100) + '%';
+  const uiReset = document.createElement('button'); uiReset.textContent = t('uiScaleReset');
+  uiRange.oninput = () => setUiScale(+uiRange.value / 100, false);
+  uiRange.onchange = () => setUiScale(+uiRange.value / 100, true);
+  uiReset.onclick = () => setUiScale(1);
+  uiRow.append(uiLab, uiRange, uiVal, uiReset); box.appendChild(uiRow);
+  const uiHint = document.createElement('p'); uiHint.className = 'hintline'; uiHint.textContent = t('uiScaleHint'); box.appendChild(uiHint);
   const tabs = document.createElement('div'); tabs.className = 'mapTabs';
   for (const [id, key] of [['scale', 'tabScale'], ['path', 'tabPath']]) {
     const b = document.createElement('button'); b.textContent = t(key); b.classList.toggle('on', mapTab === id); b.onclick = () => { mapTab = id; buildMapPop(); }; tabs.appendChild(b);
@@ -1336,8 +1413,12 @@ $('#lyOpacity').onchange = () => pushHistory();
 
 // keyboard
 window.addEventListener('keydown', (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && (e.key === '=' || e.key === '+' || e.code === 'Equal' || e.code === 'NumpadAdd')) { e.preventDefault(); bumpUiScale(1); return; }
+  if (mod && (e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract')) { e.preventDefault(); bumpUiScale(-1); return; }
+  if (mod && (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0') && !e.shiftKey) { e.preventDefault(); setUiScale(1); return; }
   const tag = (e.target.tagName || '').toLowerCase(); if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-  const k = e.key.toLowerCase(); const mod = e.ctrlKey || e.metaKey;
+  const k = e.key.toLowerCase();
   if (mod && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && k === 'y') { e.preventDefault(); redo(); return; }
   if (mod && k === 's') { e.preventDefault(); saveProject(e.shiftKey); return; }
@@ -1454,5 +1535,5 @@ boot();
 window.__fmap = {
   get doc() { return doc; }, setTool, select, undo, redo, exportImage, serialize, openProjectText, view, fitView, toDoc, toScreen, applyStyle, commitDraft, showRoutePanel,
   layers: () => doc.layers.map(l => ({ name: l.name, items: l.items.length, visible: l.visible, locked: l.locked })),
-  history: () => ({ idx: hIdx, len: history.length }), get opts() { return opts; }
+  history: () => ({ idx: hIdx, len: history.length }),   get opts() { return opts; }, get uiScale() { return uiScale; }, setUiScale
 };

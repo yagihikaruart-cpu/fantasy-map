@@ -1,6 +1,8 @@
-:root{--bg:#1f1d1b;--panel:#2c2926;--panel2:#363230;--line:#46403b;--text:#ece4d6;--muted:#a99f90;--accent:#c9a45c;--accent2:#e2c487;--sel:#4b6f72}
+:root{--bg:#1f1d1b;--panel:#2c2926;--panel2:#363230;--line:#46403b;--text:#ece4d6;--muted:#a99f90;--accent:#c9a45c;--accent2:#e2c487;--sel:#4b6f72;--ui:1}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:13px/1.35 "Philosopher",system-ui,sans-serif;overflow:hidden}
+body{display:flex;flex-direction:column}
+#topbar,#optbar,#status,#side,#toolbar,dialog,#toast,#updateBar,#stylePop,#mapPop,#toolPop,#routePop,#regionTip,.stampMenu{zoom:var(--ui)}
 button,select,input{font:inherit;color:var(--text)}
 button{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:4px 9px;cursor:pointer;white-space:nowrap}
 button:hover{border-color:var(--accent)}
@@ -11,13 +13,13 @@ select,input[type=text],input[type=number]{background:#1c1a18;border:1px solid v
 input[type=number]{width:78px}
 input[type=range]{accent-color:var(--accent);width:110px}
 input[type=color]{width:30px;height:24px;border:1px solid var(--line);border-radius:4px;background:none;padding:0}
-#topbar{height:46px;display:flex;align-items:center;gap:10px;padding:0 10px;background:var(--panel);border-bottom:1px solid var(--line)}
+#topbar{min-height:46px;height:auto;display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:4px 10px;background:var(--panel);border-bottom:1px solid var(--line)}
 #topbar .brand{display:flex;align-items:center;gap:7px;font-family:"Cinzel Decorative","Cinzel",serif;font-weight:700;color:var(--accent2);font-size:14px;white-space:nowrap}
 #topbar .brand img{width:28px;height:28px}
 #topbar .group{display:flex;gap:4px;align-items:center;padding-left:8px;border-left:1px solid var(--line)}
 #topbar label{display:flex;gap:5px;align-items:center;color:var(--muted)}
-.spacer{flex:1}
-#main{display:flex;height:calc(100% - 46px)}
+.spacer{flex:1 1 12px;min-width:8px}
+#main{display:flex;flex:1;min-height:0;height:auto}
 #toolbar{width:52px;background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding:6px 0;gap:4px;overflow-y:auto}
 #toolbar button{width:38px;height:38px;padding:0;display:grid;place-items:center}
 #toolbar button svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
@@ -108,3 +110,6 @@ dialog .row{margin:6px 0}
 .aspects button{font-size:12px;padding:3px 7px}
 #toolbar button.exportish{margin-top:auto;background:#6b5124;border-color:var(--accent)}
 .hintline{color:var(--muted);font-size:12px;margin:4px 0 0}
+.uiScaleRow{display:flex;align-items:center;gap:6px;margin:0 0 8px;flex-wrap:wrap}
+.uiScaleRow input[type=range]{flex:1;min-width:90px}
+.uiScaleRow b{min-width:42px;text-align:right}
