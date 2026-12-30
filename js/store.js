@@ -16,3 +16,10 @@ export async function loadAutosave() {
   return localStorage.getItem('fmap-autosave');
 }
 export async function loadPrevious() { try { return await get('autosave-prev'); } catch { return null; } }
+export async function saveStampLibrary(stamps) {
+  try { await put('stamp-library', stamps || {}); } catch { try { localStorage.setItem('fmap-stamps', JSON.stringify(stamps || {})); } catch { } }
+}
+export async function loadStampLibrary() {
+  try { const v = await get('stamp-library'); if (v) return v; } catch { }
+  try { return JSON.parse(localStorage.getItem('fmap-stamps') || 'null'); } catch { return null; }
+}
