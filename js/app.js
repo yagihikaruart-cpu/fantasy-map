@@ -1,13 +1,15 @@
 import { uid, clamp, makeCanvas, r1, downloadBlob, readFileAs, mulberry32 } from './utils.js';
 import { STAMPS, STAMP_MAP, CATEGORIES, stampThumb, PALETTES } from './stamps.js';
 import { renderPaper, PAPERS, PAPER_KEYS, PAPER_CHOICES, paperBaseColor } from './paper.js';
-import { renderLayerContents, renderDocument, drawStroke, drawStamp, itemBox, imageCache, LAND_DEFAULTS, pathRiver } from './render.js';
+import { renderLayerContents, renderDocument, drawStroke, drawStamp, itemBox, imageCache, LAND_DEFAULTS, pathRiver, drawLegend } from './render.js';
 import { t, setLang, getLang, applyI18n, stampName } from './i18n.js';
 import * as store from './store.js';
 import { STYLE_KEYS, styleOf, styleName, landOf } from './styles.js';
 import { PATH_KINDS, nodesFromFreehand, hitPath, pathMidpoints, snapTarget, samplePath, pathLength, nearestOnPath, defaultScale, defaultTravel, formatDistance, riverWidthAt } from './paths.js';
 import { migrateDoc, applyStylePaper } from './migrate.js';
 import { jpegPdf, canvasJpeg } from './pdf.js';
+import { regionDefaults, snapToNeighbours, snapRegionNodes, bucketRegion, brushRegion, hitRegion, nextRegionColor, allRegions, pointInRegion } from './regions.js';
+import { buildRouteNodes, routeLengthPx, travelTime } from './routes.js';
 
 const BUNDLED_FONTS = ['EB Garamond', 'Cormorant Garamond', 'Philosopher', 'Marck Script', 'Kurale', 'Cinzel', 'Cinzel Decorative', 'IM Fell English SC', 'Pirata One', 'Forum', 'Bad Script'];
 const PRESETS = [
@@ -33,7 +35,8 @@ const defaultsOpts = () => ({
   river: { size: 10, opacity: 1, color: THEME_TOOL_COLORS.ink.river, reverse: false, mode: 'channel', chSize: 46, taper: 0.1 },
   road: { size: 4, opacity: 1, color: THEME_TOOL_COLORS.ink.road, roadStyle: 'dashed' },
   paths: { kind: 'road', width: 4, smooth: 0.6, snap: true },
-  region: { clipToCoast: true, name: '' },
+  region: { clipToCoast: true, name: '', mode: 'contour', color: '#c45c4a', fillOpacity: 0.26, border: 'none', borderWidth: 2.2, hatch: false, brush: 70 },
+  route: { mode: 'horse', name: '' },
   terrain: { biome: 'forest', size: 70 },
   ruler: { alongRoad: false },
   pin: { name: '' },
@@ -63,7 +66,7 @@ function newDoc(w = 3508, h = 2480, style = 'ink', title) {
   const names = t('layerNames');
   const roles = ['sea', 'land', 'paths', 'objects', 'labels', 'frame', 'above'];
   const layers = roles.map((r, i) => makeLayer(names[i], r));
-  return { app: 'fantasy-map-studio', version: 2, title: title || t('untitled'), width: w, height: h, style, paper: { type: styleOf(style).paper || 'parchment', seed: Math.floor(Math.random() * 1e6), color: null }, layers, activeLayer: layers[1].id, assets: { stamps: {}, fonts: {}, overrides: {} }, scale: defaultScale(), travel: defaultTravel(), created: new Date().toISOString() };
+  return { app: 'fantasy-map-studio', version: 2, title: title || t('untitled'), width: w, height: h, style, paper: { type: styleOf(style).paper || 'parchment', seed: Math.floor(Math.random() * 1e6), color: null }, layers, activeLayer: layers[1].id, assets: { stamps: {}, fonts: {}, overrides: {} }, scale: defaultScale(), travel: defaultTravel(), showRegions: true, showLegend: true, showRoutes: true, created: new Date().toISOString() };
 }
 const layerById = (id) => doc.layers.find(l => l.id === id);
 const activeLayer = () => layerById(doc.activeLayer) || doc.layers[doc.layers.length - 1];
@@ -127,6 +130,7 @@ function draw() {
     const c = (live && live.layerId === layer.id && live.liveCache) ? caches.get(layer.id) : ensureCache(layer);
     g.globalAlpha = layer.opacity ?? 1; g.drawImage(c.canvas, 0, 0, doc.width, doc.height); g.globalAlpha = 1;
   }
+  if (doc.showLegend !== false && doc.showRegions !== false) drawLegend(g, doc, doc.style);
   if (doc.scale && doc.scale.showBar) drawViewScaleBar(g);
   drawOverlay(g, d);
   $('#stZoom').textContent = `${t('zoom')}: ${Math.round(view.zoom * 100)}%`;
@@ -148,12 +152,13 @@ function drawOverlay(g, d) {
     }
   }
   if (live && live.kind === 'lasso') { g.strokeStyle = '#e2c487'; g.lineWidth = 2 * px; g.beginPath(); live.item.pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.closePath(); g.stroke(); g.fillStyle = '#e2c48733'; g.fill(); }
+  if (live && live.kind === 'regionBrush') { g.strokeStyle = opts.region.color || '#c45c4a'; g.globalAlpha = 0.45; g.lineWidth = opts.region.brush; g.lineCap = 'round'; g.beginPath(); live.pts.forEach((p, i) => i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)); g.stroke(); g.globalAlpha = 1; }
   drawDraft(g, px);
-  const pathSel = it && it.type === 'path' ? it : null;
+  const pathSel = it && (it.type === 'path' || it.type === 'region' || it.type === 'route') ? it : null;
   if (pathSel) drawPathHandles(g, pathSel, px);
   if (rulerPts.length) drawRuler(g, px);
   if (!hover) return;
-  const brushTools = { pen: 1, land: 1, water: 1, eraser: 1, river: 1, road: 1, terrain: 1 };
+  const brushTools = { pen: 1, land: 1, water: 1, eraser: 1, river: 1, road: 1, terrain: 1, region: opts.region.mode === 'brush' ? 1 : 0 };
   if (brushTools[tool] && !(tool === 'land' && opts.land.shape === 'lasso')) {
     const r = toolSize() / 2; g.strokeStyle = '#fff'; g.lineWidth = 1 * px; g.beginPath(); g.arc(hover[0], hover[1], Math.max(r, 2 * px), 0, 7); g.stroke();
     g.strokeStyle = '#000'; g.beginPath(); g.arc(hover[0], hover[1], Math.max(r, 2 * px) + px, 0, 7); g.stroke();
@@ -164,7 +169,7 @@ function drawOverlay(g, d) {
   }
 }
 
-const toolSize = () => (tool === 'river' && opts.river.mode === 'channel' ? opts.river.chSize : opts[tool].size);
+const toolSize = () => (tool === 'river' && opts.river.mode === 'channel' ? opts.river.chSize : tool === 'region' ? opts.region.brush : opts[tool].size);
 
 // ---------------- land layer targeting & silent-failure warnings ----------------
 // The land brush always paints on the «Суша» (land) layer unless the user explicitly selected another layer
@@ -210,6 +215,7 @@ function makeStampItem(x, y, key, seed, scaleMul = 1) {
   const u = unit() * opts.stamp.size * scaleMul;
   return { id: uid(), type: 'stamp', key, x: r1(x), y: r1(y), w: r1(def.w * u), h: r1(def.h * u), rot: 0, seed };
 }
+function pointInRegionSafe(it, x, y) { return it.nodes && it.nodes.length >= 3 && pointInRegion(it.nodes, x, y); }
 function hitTest(x, y) {
   const tol = 8 / view.zoom;
   for (let li = doc.layers.length - 1; li >= 0; li--) {
@@ -217,6 +223,8 @@ function hitTest(x, y) {
     for (let i = l.items.length - 1; i >= 0; i--) {
       const it = l.items[i];
       if (it.type === 'path' && hitPath(it, x, y, tol) != null) return { layer: l, item: it };
+      if (it.type === 'region' && doc.showRegions !== false && it.nodes && pointInRegionSafe(it, x, y)) return { layer: l, item: it };
+      if (it.type === 'route' && doc.showRoutes !== false && hitPath({ nodes: it.nodes, kind: 'road', width: 8 }, x, y, tol) != null) return { layer: l, item: it };
       const b = itemBox(it); if (!b) continue;
       if (it.type === 'stamp' && STAMP_MAP[it.key]?.frame) { // frames: only the border band is clickable
         const m = Math.min(doc.width, doc.height) * 0.06; if (x > m && y > m && x < doc.width - m && y < doc.height - m) continue;
@@ -346,22 +354,25 @@ function onDown(e) {
   }
   if (tool === 'select') {
     const it = sel && findItem(sel.itemId);
-    if (it && it.type === 'path') {
+    if (it && (it.type === 'path' || it.type === 'region' || it.type === 'route')) {
       const handle = pathHandleAt(it, x, y);
       if (handle) {
-        if (handle.kind === 'node' && e.altKey) { if (it.nodes.length > 2) { it.nodes.splice(handle.i, 1); markDirty(findItemLayer(it.id)); touchLand(); pushHistory(); renderProps(); } return; }
+        if (handle.kind === 'node' && e.altKey) { if (it.nodes.length > (it.type === 'region' ? 3 : 2)) { it.nodes.splice(handle.i, 1); markDirty(findItemLayer(it.id)); touchLand(); pushHistory(); renderProps(); } return; }
         live = { kind: 'node', item: it, layerId: findItemLayer(it.id).id, handle, moved: false };
         nodeSel = handle.kind === 'node' ? handle.i : -1; requestDraw(); return;
       }
     }
-    const h = it && it.type !== 'path' ? handleHit(sx, sy) : null;
+    const h = it && it.type !== 'path' && it.type !== 'region' && it.type !== 'route' ? handleHit(sx, sy) : null;
     if (h && it) { const b = itemBox(it); live = { kind: h, item: it, layerId: findItemLayer(it.id).id, cx: b.cx, cy: b.cy, sx: x, sy: y, w: it.w, h: it.h, size: it.size, rot: it.rot || 0 }; return; }
     const hit = hitTest(x, y);
-    if (hit && hit.item.type === 'path') { select(hit.layer, hit.item); return; }
+    if (hit && (hit.item.type === 'path' || hit.item.type === 'region' || hit.item.type === 'route')) { select(hit.layer, hit.item); if (hit.item.type === 'route') showRoutePanel(hit.item); return; }
     if (hit) { select(hit.layer, hit.item); live = { kind: 'move', item: hit.item, layerId: hit.layer.id, sx: x, sy: y, ix: hit.item.x, iy: hit.item.y, moved: false }; }
     else select(null, null);
     return;
   }
+  if (tool === 'route') { onRouteClick(x, y); return; }
+  if (tool === 'region' && opts.region.mode === 'bucket') { makeBucketRegion(x, y); return; }
+  if (tool === 'region' && opts.region.mode === 'brush') { startRegionBrush(x, y); return; }
   if (tool === 'paths' || tool === 'region') { startDraft(x, y, tool === 'region'); return; }
   if (tool === 'ruler') { addRulerPoint(x, y, e.shiftKey); return; }
   if (tool === 'pin') {
@@ -461,7 +472,7 @@ function onMove(e) {
   const [sx, sy] = evPos(e); if (pointers.has(e.pointerId)) pointers.set(e.pointerId, [sx, sy]);
   const [x, y] = toDoc(sx, sy); hover = [x, y];
   if (checkLostRelease(e)) { requestDraw(); return; }
-  if (!live) { requestDraw(); return; }
+  if (!live) { updateRegionTip(x, y); requestDraw(); return; }
   if (live.kind === 'pinch' && pointers.size === 2) { const ps = [...pointers.values()]; const dd = Math.hypot(ps[0][0] - ps[1][0], ps[0][1] - ps[1][1]); const c = [(ps[0][0] + ps[1][0]) / 2, (ps[0][1] + ps[1][1]) / 2]; const z = clamp(live.z0 * dd / live.d0, 0.02, 8); const dx = (live.c0[0] - live.o0[0]) / live.z0, dy = (live.c0[1] - live.o0[1]) / live.z0; view.zoom = z; view.ox = c[0] - dx * z; view.oy = c[1] - dy * z; requestDraw(); return; }
   if (live.kind === 'pan') { view.ox = live.ox + sx - live.sx; view.oy = live.oy + sy - live.sy; requestDraw(); return; }
   if (live.kind === 'move') {
@@ -473,7 +484,10 @@ function onMove(e) {
   }
   if (live.kind === 'node') {
     const p = snapXY(x, y, live.item.id);
-    if (live.handle.kind === 'node') { live.item.nodes[live.handle.i].x = r1(p.x); live.item.nodes[live.handle.i].y = r1(p.y); }
+    if (live.handle.kind === 'node') {
+      const snapped = live.item.type === 'region' ? snapToNeighbours(doc, p.x, p.y, live.item.id, 16 / view.zoom) : p;
+      live.item.nodes[live.handle.i].x = r1(snapped.x); live.item.nodes[live.handle.i].y = r1(snapped.y);
+    }
     else if (live.handle.kind === 'extend') {
       if (!live.extended) {
         if (live.handle.end === 0) { live.item.nodes.unshift({ x: r1(p.x), y: r1(p.y) }); live.handle.i = 0; }
@@ -483,11 +497,15 @@ function onMove(e) {
     }
     live.moved = true; markDirty(layerById(live.layerId)); if (live.item.kind === 'river' || live.item.kind === 'stream') touchLand(); return;
   }
+  if (live && live.kind === 'regionBrush') {
+    live.pts.push({ x, y }); requestDraw(); return;
+  }
   if (draft && draft.down) {
     draft.moved = draft.moved || Math.hypot(x - draft.x0, y - draft.y0) * view.zoom > 5;
     if (draft.moved) { draft.free = draft.free || []; draft.free.push({ x, y }); requestDraw(); }
     return;
   }
+  updateRegionTip(x, y);
   if (live.kind === 'scale') {
     const f = Math.max(0.02, Math.hypot(x - live.cx, y - live.cy) / Math.max(1e-6, Math.hypot(live.sx - live.cx, live.sy - live.cy)));
     if (live.item.type === 'text') live.item.size = r1(Math.max(2, live.size * f)); else { live.item.w = r1(live.w * f); live.item.h = r1(live.h * f); }
@@ -541,6 +559,7 @@ function checkLostRelease(e) {
 }
 function finishLive(opts_ = {}) {
   if (swPendingReload && (!live || live.kind === 'stroke' || live.kind === 'lasso' || live.kind === 'scatter')) setTimeout(() => { if (!live) tryUpdateReload(); }, 50);
+  if (live && live.kind === 'regionBrush') { finishRegionBrush(); return; }
   if (draft && draft.down) { finishDraftPointer(); return; }
   if (!live) return; const L = live; live = null;
   if (L.kind === 'pinch' || L.kind === 'pan') { requestDraw(); return; }
@@ -600,7 +619,10 @@ function commitDraft() {
   if (!draft || draft.nodes.length < (draft.region ? 3 : 2)) { draft = null; requestDraw(); return; }
   const layer = draft.region ? (doc.layers.find(l => l.role === 'objects') || activeLayer()) : pathsLayer();
   let item;
-  if (draft.region) item = { id: uid(), type: 'region', nodes: draft.nodes, name: opts.region.name || '', clipToCoast: !!opts.region.clipToCoast, opacity: 1 };
+  if (draft.region) {
+    item = { id: uid(), type: 'region', nodes: draft.nodes, name: opts.region.name || '', clipToCoast: !!opts.region.clipToCoast, opacity: 1, closed: true, ...regionDefaults(allRegions(doc).length), color: opts.region.color || nextRegionColor(doc), fillOpacity: opts.region.fillOpacity, border: opts.region.border, borderWidth: opts.region.borderWidth, hatch: !!opts.region.hatch };
+    snapRegionNodes(doc, item, 18 / view.zoom);
+  }
   else {
     const kind = opts.paths.kind;
     item = { id: uid(), type: 'path', kind, nodes: draft.nodes, closed: false, width: kind === 'river' ? Math.max(opts.paths.width, opts.river.chSize || 28) : opts.paths.width, name: '', label: false, carve: kind === 'river', opacity: 1, seed: Math.floor(Math.random() * 1e6), bridges: true };
@@ -608,7 +630,75 @@ function commitDraft() {
     const hit = snapTarget(doc, end.x, end.y, 16 / view.zoom, null);
     if (hit && hit.river && kind === 'river') { end.x = hit.x; end.y = hit.y; item.joinWidth = hit.width; }
   }
-  layer.items.push(item); draft = null; select(layer, item); markDirty(layer); if (item.kind === 'river') touchLand(); pushHistory();
+  if (item.type === 'region') layer.items.unshift(item); else layer.items.push(item);
+  draft = null; select(layer, item); markDirty(layer); if (item.kind === 'river') touchLand(); pushHistory();
+}
+function addRegionItem(nodes, name) {
+  if (!nodes || nodes.length < 3) { toast(t('regionEmpty'), 3000); return; }
+  const layer = doc.layers.find(l => l.role === 'objects') || activeLayer();
+  const item = { id: uid(), type: 'region', nodes, name: name || opts.region.name || '', clipToCoast: !!opts.region.clipToCoast, opacity: 1, closed: true, ...regionDefaults(allRegions(doc).length), color: opts.region.color || nextRegionColor(doc), fillOpacity: opts.region.fillOpacity, border: opts.region.border, borderWidth: opts.region.borderWidth, hatch: !!opts.region.hatch };
+  snapRegionNodes(doc, item, 16 / view.zoom);
+  layer.items.unshift(item); select(layer, item); markDirty(layer); pushHistory();
+}
+function makeBucketRegion(x, y) {
+  addRegionItem(bucketRegion(doc, x, y, !!opts.region.clipToCoast));
+}
+function startRegionBrush(x, y) {
+  live = { kind: 'regionBrush', pts: [{ x, y }] };
+}
+function finishRegionBrush() {
+  const pts = live.pts; live = null;
+  addRegionItem(brushRegion(doc, pts, opts.region.brush || 70, !!opts.region.clipToCoast));
+}
+let routeStart = null;
+function onRouteClick(x, y) {
+  const hit = hitTest(x, y);
+  const place = hit && (hit.item.type === 'stamp' || hit.item.type === 'pin' || hit.item.type === 'text') ? { x: hit.item.x, y: hit.item.y, name: hit.item.name || hit.item.text || '' } : { x, y, name: '' };
+  if (!routeStart) { routeStart = place; toast(t('routePickEnd'), 2500); requestDraw(); return; }
+  const nodes = buildRouteNodes(doc, routeStart, place);
+  const layer = pathsLayer();
+  const item = { id: uid(), type: 'route', nodes, name: opts.route.name || ((routeStart.name && place.name) ? routeStart.name + ' — ' + place.name : t('routeDefault')), mode: opts.route.mode || 'horse', color: null, width: 2.6 };
+  layer.items.push(item); routeStart = null; select(layer, item); markDirty(layer); pushHistory(); showRoutePanel(item);
+}
+function showRoutePanel(it) {
+  const box = $('#routePop'); if (!box) return;
+  box.hidden = false; box.innerHTML = '';
+  doc.travel = doc.travel || { foot: 30, horse: 50, fast: 80, cart: 25, hours: 8 };
+  const km = routeLengthPx(it.nodes || []) * kmPerPx();
+  const mode = it.mode || 'horse';
+  const speed = doc.travel[mode] || 50;
+  const time = travelTime(km, speed * (doc.travel.tempo || 1), doc.travel.hours || 8);
+  const h = document.createElement('h3'); h.textContent = t('routePanel'); box.appendChild(h);
+  const name = document.createElement('input'); name.type = 'text'; name.value = it.name || ''; name.onkeydown = e => e.stopPropagation();
+  name.onchange = () => { it.name = name.value; markDirty(findItemLayer(it.id)); pushHistory(); };
+  box.appendChild(name);
+  const dist = document.createElement('p'); dist.textContent = formatDistance(km, 'saeth'); box.appendChild(dist);
+  const modes = document.createElement('div'); modes.className = 'aspects';
+  for (const [k, key] of [['foot', 'modeFoot'], ['horse', 'modeHorse'], ['fast', 'modeFast'], ['cart', 'modeCart']]) {
+    const b = document.createElement('button'); b.textContent = t(key); b.classList.toggle('on', mode === k);
+    b.onclick = () => { it.mode = k; opts.route.mode = k; pushHistory(); showRoutePanel(it); };
+    modes.appendChild(b);
+  }
+  box.appendChild(modes);
+  const sp = document.createElement('label'); sp.textContent = t('speedDay');
+  const inp = document.createElement('input'); inp.type = 'number'; inp.value = speed;
+  inp.onchange = () => { doc.travel[mode] = +inp.value || speed; pushHistory(); showRoutePanel(it); };
+  sp.appendChild(inp); box.appendChild(sp);
+  const tm = document.createElement('p'); tm.textContent = t('travelTime') + ': ' + time.days + ' ' + t('daysShort') + ' ' + time.hours + ' ' + t('hoursShort'); box.appendChild(tm);
+  const hide = document.createElement('button'); hide.textContent = doc.showRoutes === false ? t('showRoutes') : t('hideRoutes');
+  hide.onclick = () => { doc.showRoutes = doc.showRoutes === false; markAllDirty(); pushHistory(); showRoutePanel(it); };
+  box.appendChild(hide);
+}
+function updateRegionTip(x, y) {
+  const tip = $('#regionTip'); if (!tip) return;
+  if (doc.showRegions === false) { tip.hidden = true; return; }
+  const region = hitRegion(doc, x, y);
+  if (!region || (!region.name && !region.note)) { tip.hidden = true; return; }
+  tip.hidden = false;
+  tip.textContent = region.name + (region.note ? ' — ' + region.note : '');
+  const [sx, sy] = toScreen(x, y);
+  const r = view$.getBoundingClientRect();
+  tip.style.left = (r.left + sx + 14) + 'px'; tip.style.top = (r.top + sy + 14) + 'px';
 }
 function cancelDraft() { draft = null; requestDraw(); }
 function addRulerPoint(x, y, along) {
@@ -655,12 +745,13 @@ const ICONS = {
   region: '<path d="M5 7l6-3 8 3-1 9-8 3-6-4z"/>',
   terrain: '<path d="M4 16c2-6 4-6 6 0M10 16c2-7 4-7 6 0M15 17c1.5-4 3-4 4.5 0"/>',
   ruler: '<path d="M4 16L16 4l4 4L8 20z"/><path d="M8 12l2 2M11 9l2 2"/>',
+  route: '<path d="M5 18c3-8 5-2 8-8 2-4 4-3 6-6" stroke-dasharray="1.5 2.5"/><circle cx="5" cy="18" r="1.5"/><circle cx="19" cy="4" r="1.5"/>',
   pin: '<path d="M12 21s6-6.2 6-10a6 6 0 1 0-12 0c0 3.8 6 10 6 10z"/><circle cx="12" cy="11" r="1.6"/>',
   stamp: '<path d="M2.5 19l6.5-11 4 6.5 2.5-3.5 6 8z"/>',
   text: '<path d="M5 5h14M12 5v14M9 19h6"/>',
   export: '<path d="M12 4v10M8 8l4-4 4 4M5 16v3h14v-3"/>'
 };
-const TOOLS = ['select', 'hand', '|', 'pen', 'land', 'water', 'eraser', 'terrain', '|', 'paths', 'region', 'stamp', 'text', 'pin', 'ruler', '|', 'export'];
+const TOOLS = ['select', 'hand', '|', 'pen', 'land', 'water', 'eraser', 'terrain', '|', 'paths', 'region', 'route', 'stamp', 'text', 'pin', 'ruler', '|', 'export'];
 function buildToolbar() {
   const tb = $('#toolbar'); tb.innerHTML = '';
   for (const k of TOOLS) {
@@ -732,9 +823,22 @@ function buildOptbar() {
     ob.append(ctlRange(t('size'), opts.paths, 'width', 1, 40, 0.5, sv), ctlRange(t('smooth'), opts.paths, 'smooth', 0, 1, 0.05, sv), ctlCheck(t('snap'), opts.paths, 'snap', sv));
     const n = document.createElement('span'); n.className = 'note'; n.textContent = t('pathHint'); ob.append(n);
   }
-  if (tool === 'region') { ob.append(ctlCheck(t('clipCoast'), opts.region, 'clipToCoast', sv)); const n = document.createElement('span'); n.className = 'note'; n.textContent = t('regionHint'); ob.append(n); }
+  if (tool === 'region') {
+    ob.append(ctlSeg(opts.region, 'mode', [['contour', t('regionContour')], ['brush', t('regionBrush')], ['bucket', t('regionBucket')]], () => { sv(); buildOptbar(); }));
+    ob.append(ctlColor(t('color'), opts.region, 'color', sv), ctlRange(t('fillOpacity'), opts.region, 'fillOpacity', 0.08, 0.7, 0.01, sv));
+    ob.append(ctlSelect(t('borderStyle'), opts.region, 'border', [['none', t('borderNone')], ['solid', t('solid')], ['dashed', t('dashed')], ['glow', t('borderGlow')]], sv));
+    ob.append(ctlRange(t('borderWidth'), opts.region, 'borderWidth', 0.5, 8, 0.1, sv), ctlCheck(t('hatch'), opts.region, 'hatch', sv), ctlCheck(t('clipCoast'), opts.region, 'clipToCoast', sv));
+    if (opts.region.mode === 'brush') ob.append(ctlRange(t('size'), opts.region, 'brush', 12, 240, 1, sv));
+    ob.append(ctlCheck(t('showRegions'), doc, 'showRegions', () => { markAllDirty(); pushHistory(); }), ctlCheck(t('showLegend'), doc, 'showLegend', () => { requestDraw(); pushHistory(); }));
+    const n = document.createElement('span'); n.className = 'note'; n.textContent = t('regionHint'); ob.append(n);
+  }
   if (tool === 'terrain') ob.append(ctlSelect(t('t_terrain'), opts.terrain, 'biome', ['forest','pine','taiga','steppe','savanna','desert','dunes','swamp','marsh','snow','tundra','fields','orchard','heath','meadow','jungle','lava','scrub'].map(b => [b, stampName('biome-' + b)]), sv), ctlRange(t('size'), opts.terrain, 'size', 10, 240, 1, sv));
-  if (tool === 'ruler') { const n = document.createElement('span'); n.className = 'note'; n.textContent = t('rulerHint'); ob.append(n); }
+  if (tool === 'ruler') {
+    doc.scale = doc.scale || defaultScale();
+    ob.append(ctlSeg(doc.scale, 'unit', [['km', t('unit_km')], ['mi', t('unit_mi')], ['saeth', t('unit_saeth')]], () => { requestDraw(); buildOptbar(); }));
+    const n = document.createElement('span'); n.className = 'note'; n.textContent = t('rulerHint'); ob.append(n);
+  }
+  if (tool === 'route') { const n = document.createElement('span'); n.className = 'note'; n.textContent = t('routeHint'); ob.append(n); }
   if (tool === 'pin') { const n = document.createElement('span'); n.className = 'note'; n.textContent = t('t_pin'); ob.append(n); }
 }
 function buildStampOpts(target) {
@@ -850,6 +954,18 @@ function renderProps() {
     const nm = document.createElement('input'); nm.type = 'text'; nm.value = it.name || ''; nm.placeholder = t('regionName'); nm.onkeydown = e => e.stopPropagation();
     nm.oninput = () => { it.name = nm.value; upd(false); }; nm.onchange = () => upd(true); body.appendChild(nm);
     row(ctlCheck(t('clipCoast'), it, 'clipToCoast', upd));
+    const note = document.createElement('input'); note.type = 'text'; note.value = it.note || ''; note.placeholder = t('regionNote'); note.onkeydown = e => e.stopPropagation();
+    note.onchange = () => { it.note = note.value; upd(true); }; body.appendChild(note);
+    if (!it.color) it.color = '#c45c4a';
+    if (it.fillOpacity == null) it.fillOpacity = 0.26;
+    if (!it.border) it.border = 'none';
+    row(ctlColor(t('color'), it, 'color', upd), ctlRange(t('fillOpacity'), it, 'fillOpacity', 0.05, 0.8, 0.01, upd));
+    row(ctlSelect(t('borderStyle'), it, 'border', [['none', t('borderNone')], ['solid', t('solid')], ['dashed', t('dashed')], ['glow', t('borderGlow')]], upd));
+    row(ctlRange(t('borderWidth'), it, 'borderWidth', 0.5, 8, 0.1, upd), ctlCheck(t('hatch'), it, 'hatch', upd), ctlCheck(t('regionLabel'), it, 'label', upd));
+  } else if (it.type === 'route') {
+    const nm = document.createElement('input'); nm.type = 'text'; nm.value = it.name || ''; nm.onkeydown = e => e.stopPropagation();
+    nm.onchange = () => { it.name = nm.value; upd(true); showRoutePanel(it); }; body.appendChild(nm);
+    row(ctlButton(t('routePanel'), () => showRoutePanel(it)));
   } else if (it.type === 'pin') {
     const nm = document.createElement('input'); nm.type = 'text'; nm.value = it.name || ''; nm.onkeydown = e => e.stopPropagation();
     nm.oninput = () => { it.name = nm.value; upd(false); }; nm.onchange = () => upd(true); body.appendChild(nm);
@@ -1126,7 +1242,7 @@ function buildScaleTab(box) {
   }
   box.appendChild(asp);
   const units = document.createElement('div'); units.className = 'aspects';
-  for (const u of ['km', 'mi', 'league', 'u']) { const b = document.createElement('button'); b.textContent = t('unit_' + u); b.classList.toggle('on', sc.unit === u); b.onclick = () => { sc.unit = u; buildMapPop(); requestDraw(); }; units.appendChild(b); }
+  for (const u of ['km', 'mi', 'saeth', 'league', 'u']) { const b = document.createElement('button'); b.textContent = t('unit_' + u); b.classList.toggle('on', sc.unit === u); b.onclick = () => { sc.unit = u; buildMapPop(); requestDraw(); }; units.appendChild(b); }
   box.appendChild(units);
   const row = document.createElement('label'); row.textContent = t('widthKm');
   const range = document.createElement('input'); range.type = 'range'; range.min = 20; range.max = 8000; range.step = 10; range.value = Math.round(w);
@@ -1153,7 +1269,7 @@ function buildScaleTab(box) {
 }
 function buildPathTab(box) {
   const tr = doc.travel;
-  for (const [k, key] of [['foot', 'travelFoot'], ['horse', 'travelHorse'], ['cart', 'travelCart'], ['ship', 'travelShip']]) {
+  for (const [k, key] of [['foot', 'travelFoot'], ['horse', 'travelHorse'], ['fast', 'travelFast'], ['cart', 'travelCart'], ['ship', 'travelShip']]) {
     const lab = document.createElement('label'); lab.textContent = t(key);
     const inp = document.createElement('input'); inp.type = 'number'; inp.value = tr[k]; inp.onchange = () => { tr[k] = +inp.value || tr[k]; pushHistory(); };
     lab.appendChild(inp); box.appendChild(lab);
@@ -1287,7 +1403,7 @@ boot();
 
 // test / automation hook
 window.__fmap = {
-  get doc() { return doc; }, setTool, select, undo, redo, exportImage, serialize, openProjectText, view, fitView, toDoc, toScreen, applyStyle, commitDraft,
+  get doc() { return doc; }, setTool, select, undo, redo, exportImage, serialize, openProjectText, view, fitView, toDoc, toScreen, applyStyle, commitDraft, showRoutePanel,
   layers: () => doc.layers.map(l => ({ name: l.name, items: l.items.length, visible: l.visible, locked: l.locked })),
   history: () => ({ idx: hIdx, len: history.length }), get opts() { return opts; }
 };

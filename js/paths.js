@@ -413,14 +413,22 @@ export function defaultScale() {
 
 export function defaultTravel() {
   return {
-    foot: 30, horse: 60, cart: 25, ship: 140,
+    foot: 30, horse: 50, fast: 80, cart: 25, ship: 140,
     tempo: 1, hours: 8, mode: 'horse'
   };
 }
 
-export const UNIT_TO_KM = { km: 1, mi: 1.609344, league: 4.828032, u: 1 };
+// 1 saeth = 1 Sapkowski staje ≈ 192 m, from 420 staje ≈ 50 miles.
+export const SAETH_KM = 0.192;
+export const UNIT_TO_KM = { km: 1, mi: 1.609344, league: 4.828032, saeth: SAETH_KM, u: 1 };
 
 export function formatDistance(km, unit) {
+  if (unit === 'saeth') {
+    const saeth = Math.round(km / SAETH_KM);
+    const kmN = km >= 100 ? Math.round(km) : Math.round(km * 10) / 10;
+    const mi = Math.round((km / 1.609344) * 10) / 10;
+    return saeth + ' saeth (' + kmN + ' км / ' + mi + ' миль)';
+  }
   const f = UNIT_TO_KM[unit] || 1;
   const v = km / f;
   const n = v >= 100 ? Math.round(v) : Math.round(v * 10) / 10;
