@@ -3,7 +3,8 @@ import { makeCanvas, smoothPath, polyPath, roughen, mulberry32 } from './utils.j
 import { drawStampShape, STAMP_MAP } from './stamps.js';
 import { renderPaper } from './paper.js';
 import { STYLES, landOf, styleOf } from './styles.js';
-import { drawPathItem, riverCarveItems, findCrossings, pathBounds } from './paths.js';
+import { drawPathItem, riverCarveItems, findCrossings, pathBounds, formatDistance, UNIT_TO_KM } from './paths.js';
+import { regionCentroid, regionBounds, allRegions } from './regions.js';
 
 export const imageCache = new Map(); // custom stamp id -> HTMLImageElement
 
@@ -239,23 +240,65 @@ function drawRegion(ctx, it, style) {
   const look = styleOf(style).region;
   const nodes = it.nodes || [];
   if (nodes.length < 3) return;
+  const color = it.color || look.stroke || '#8a4a32';
   ctx.save();
   ctx.beginPath();
   nodes.forEach((n, i) => i ? ctx.lineTo(n.x, n.y) : ctx.moveTo(n.x, n.y));
   ctx.closePath();
-  ctx.fillStyle = it.color || look.fill;
-  ctx.globalAlpha = it.opacity ?? 1;
+  ctx.fillStyle = color;
+  ctx.globalAlpha = (it.fillOpacity ?? 0.26) * (it.opacity ?? 1);
   ctx.fill();
-  ctx.strokeStyle = look.stroke; ctx.lineWidth = 2; ctx.stroke();
-  if (it.name) {
-    let x = 0, y = 0; nodes.forEach(n => { x += n.x; y += n.y; });
-    x /= nodes.length; y /= nodes.length;
-    const lab = styleOf(style).label;
-    ctx.font = `600 ${it.labelSize || 28}px "${lab.font}", serif`;
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.lineWidth = 4; ctx.strokeStyle = lab.halo; ctx.strokeText(it.name, x, y);
-    ctx.fillStyle = lab.color; ctx.fillText(it.name, x, y);
+  if (it.hatch) {
+    ctx.save(); ctx.clip();
+    const b = regionBounds(nodes);
+    ctx.globalAlpha = 0.28; ctx.strokeStyle = color; ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    for (let x = b.x0 - b.h; x < b.x1 + b.h; x += 9) { ctx.moveTo(x, b.y0); ctx.lineTo(x + b.h, b.y1); }
+    ctx.stroke(); ctx.restore();
   }
+  const border = it.border || 'solid';
+  if (border !== 'none') {
+    ctx.globalAlpha = it.opacity ?? 1;
+    ctx.strokeStyle = color; ctx.lineWidth = it.borderWidth || 2.2; ctx.lineJoin = 'round';
+    if (border === 'dashed') ctx.setLineDash([10, 7]);
+    if (border === 'glow') { ctx.shadowColor = color; ctx.shadowBlur = 12; ctx.lineWidth = (it.borderWidth || 2.2) + 1; }
+    ctx.stroke();
+    ctx.setLineDash([]); ctx.shadowBlur = 0;
+  }
+  ctx.restore();
+}
+
+function drawRegionLabel(ctx, it, style) {
+  if (!it.name || it.label === false || !it.nodes || it.nodes.length < 3) return;
+  const c = regionCentroid(it.nodes);
+  const b = regionBounds(it.nodes);
+  const size = it.labelSize || Math.max(18, Math.min(56, Math.min(b.w, b.h) * 0.14));
+  const lab = styleOf(style).label;
+  ctx.save();
+  ctx.font = `600 ${size}px "${lab.font}", serif`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.lineWidth = Math.max(3, size * 0.16); ctx.strokeStyle = lab.halo; ctx.strokeText(it.name, c.x, c.y);
+  ctx.fillStyle = lab.color; ctx.fillText(it.name, c.x, c.y);
+  ctx.restore();
+}
+
+export function drawLegend(ctx, doc, style) {
+  if (doc.showLegend === false || doc.showRegions === false) return;
+  const regions = allRegions(doc).filter(r => r.name);
+  if (!regions.length) return;
+  const lab = styleOf(style).label;
+  const row = 28, pad = 14, w = 220, h = pad * 2 + regions.length * row;
+  const x = doc.width - w - 36, y = 36;
+  ctx.save();
+  ctx.globalAlpha = 0.88; ctx.fillStyle = lab.halo; ctx.fillRect(x, y, w, h);
+  ctx.globalAlpha = 1; ctx.strokeStyle = lab.color; ctx.lineWidth = 1.2; ctx.strokeRect(x, y, w, h);
+  ctx.font = `600 16px "${lab.font}", serif`; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  regions.forEach((r, i) => {
+    const yy = y + pad + i * row + row / 2;
+    ctx.globalAlpha = 0.85; ctx.fillStyle = r.color || '#8a4a32'; ctx.fillRect(x + 12, yy - 8, 22, 16);
+    ctx.globalAlpha = 1; ctx.strokeStyle = lab.color; ctx.strokeRect(x + 12, yy - 8, 22, 16);
+    ctx.fillStyle = lab.color; ctx.fillText(r.name, x + 42, yy);
+  });
   ctx.restore();
 }
 
@@ -291,6 +334,11 @@ export function itemBox(it) {
     return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0 + 12, h: y1 - y0 + 12, rot: 0 };
   }
   if (it.type === 'pin') return { cx: it.x, cy: it.y, w: 28, h: 36, rot: 0 };
+  if (it.type === 'route' && it.nodes && it.nodes.length) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const n of it.nodes) { x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y); x1 = Math.max(x1, n.x); y1 = Math.max(y1, n.y); }
+    return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, w: x1 - x0 + 16, h: y1 - y0 + 16, rot: 0 };
+  }
   return null;
 }
 
@@ -312,6 +360,7 @@ export function renderLayerContents(layer, doc, W, H, s, landCache) {
   for (const it of layer.items) {
     if (it._hidden) continue;
     if (it.type === 'pin' && doc.pinsHidden) continue;
+    if (it.type === 'region' && doc.showRegions === false) continue;
     if (it.type === 'land') {
       if (landDone) continue; landDone = true;
       const L = layer.land || LAND_DEFAULTS[style] || LAND_DEFAULTS.ink;
@@ -341,12 +390,16 @@ export function renderLayerContents(layer, doc, W, H, s, landCache) {
         const rc = makeCanvas(W, H); const rg = rc.getContext('2d');
         rg.setTransform(s, 0, 0, s, 0, 0); drawRegion(rg, it, style);
         clipCanvasToLand(rc, doc, W, H, s);
-        ctx.restore(); ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(rc, 0, 0); ctx.restore(); continue;
+        ctx.restore(); ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(rc, 0, 0); ctx.restore();
+        ctx.save(); ctx.setTransform(s, 0, 0, s, 0, 0); drawRegionLabel(ctx, it, style); ctx.restore();
+        continue;
       }
       drawRegion(ctx, it, style);
+      drawRegionLabel(ctx, it, style);
     }
     else if (it.type === 'terrain') drawTerrain(ctx, it, style);
     else if (it.type === 'pin') drawPin(ctx, it, style);
+    else if (it.type === 'route') { if (doc.showRoutes !== false) drawRoute(ctx, it, style); }
     ctx.restore();
   }
   // A land layer with no land strokes still needs to show carved rivers.
@@ -383,6 +436,26 @@ function paintSeaHatch(img, mask, color) {
   g.restore();
 }
 
+function drawRoute(ctx, it, style) {
+  const nodes = it.nodes || [];
+  if (nodes.length < 2) return;
+  const lab = styleOf(style).label;
+  ctx.save();
+  ctx.strokeStyle = it.color || lab.color; ctx.fillStyle = ctx.strokeStyle;
+  ctx.lineWidth = it.width || 2.4; ctx.lineCap = 'round';
+  ctx.setLineDash([1.2, 7]);
+  ctx.beginPath(); nodes.forEach((n, i) => i ? ctx.lineTo(n.x, n.y) : ctx.moveTo(n.x, n.y)); ctx.stroke();
+  ctx.setLineDash([]);
+  for (const n of [nodes[0], nodes[nodes.length - 1]]) { ctx.beginPath(); ctx.arc(n.x, n.y, 5, 0, Math.PI * 2); ctx.fill(); }
+  if (it.name) {
+    const mid = nodes[Math.floor(nodes.length / 2)];
+    ctx.font = `600 18px "${lab.font}", serif`; ctx.textAlign = 'center';
+    ctx.lineWidth = 3; ctx.strokeStyle = lab.halo; ctx.strokeText(it.name, mid.x, mid.y - 10);
+    ctx.fillStyle = lab.color; ctx.fillText(it.name, mid.x, mid.y - 10);
+  }
+  ctx.restore();
+}
+
 function drawPin(ctx, it, style) {
   const lab = styleOf(style).label;
   ctx.save(); ctx.translate(it.x, it.y);
@@ -409,6 +482,9 @@ export function renderDocument(doc, scale, { transparent = false, background = n
     ctx.globalAlpha = layer.opacity ?? 1; ctx.globalCompositeOperation = layer.blend || 'source-over';
     ctx.drawImage(lc, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
   }
+  if (doc.showLegend !== false && doc.showRegions !== false) {
+    ctx.save(); ctx.setTransform(scale, 0, 0, scale, 0, 0); drawLegend(ctx, doc, view.style); ctx.restore();
+  }
   if (scaleBar || (doc.scale && doc.scale.showBar)) drawScaleBar(ctx, doc, scale, view.style);
   return out;
 }
@@ -429,13 +505,14 @@ function drawScaleBar(ctx, doc, scale, style) {
   const kmPerPx = sc.kmPerPx || (sc.widthKm ? sc.widthKm / doc.width : null);
   if (!kmPerPx) return;
   const unit = sc.unit || 'km';
-  const toKm = unit === 'mi' ? 1.609344 : unit === 'league' ? 4.828032 : 1;
+  const toKm = UNIT_TO_KM[unit] || 1;
   // choose a round length
   const targetPx = 140 * scale;
   let km = targetPx * kmPerPx;
-  const nice = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000];
+  const nice = unit === 'saeth' ? [5, 10, 20, 25, 50, 100, 200, 250, 500] : [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000];
   let shown = nice[0];
-  for (const n of nice) if (n <= km * 1.4) shown = n;
+  const kmShown = km / toKm;
+  for (const n of nice) if (n <= kmShown * 1.4) shown = n;
   const px = (shown * toKm) / kmPerPx * scale;
   const x = 36 * scale, y = doc.height * scale - 36 * scale;
   const lab = styleOf(style).label;
@@ -443,8 +520,7 @@ function drawScaleBar(ctx, doc, scale, style) {
   ctx.strokeStyle = lab.color; ctx.fillStyle = lab.color; ctx.lineWidth = Math.max(1, 1.4 * scale);
   ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + px, y); ctx.moveTo(x, y - 6 * scale); ctx.lineTo(x, y + 6 * scale); ctx.moveTo(x + px, y - 6 * scale); ctx.lineTo(x + px, y + 6 * scale); ctx.stroke();
   ctx.font = `${Math.max(10, 14 * scale)}px "${lab.font}", serif`;
-  const suffix = unit === 'mi' ? 'mi' : unit === 'league' ? 'league' : unit === 'u' ? '' : 'km';
-  ctx.fillText(shown + (suffix ? ' ' + suffix : ''), x, y - 10 * scale);
+  ctx.fillText(formatDistance(shown * toKm, unit), x, y - 10 * scale);
   ctx.restore();
 }
 export { STAMP_MAP };

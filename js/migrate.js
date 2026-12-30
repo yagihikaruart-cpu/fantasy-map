@@ -2,6 +2,7 @@
 import { uid } from './utils.js';
 import { nodesFromFreehand } from './paths.js';
 import { defaultScale, defaultTravel } from './paths.js';
+import { regionDefaults } from './regions.js';
 import { styleOf } from './styles.js';
 
 function strokeToPath(it, kind) {
@@ -37,6 +38,10 @@ export function migrateDoc(o) {
   o.scale = o.scale || defaultScale();
   o.travel = o.travel || defaultTravel();
   o.pinsHidden = !!o.pinsHidden;
+  if (o.showRegions == null) o.showRegions = true;
+  if (o.showLegend == null) o.showLegend = true;
+  if (o.showRoutes == null) o.showRoutes = true;
+  o.travel = Object.assign(defaultTravel(), o.travel || {});
   if (!o.version || o.version < 2) o.version = 2;
 
   for (const l of o.layers || []) {
@@ -49,6 +54,14 @@ export function migrateDoc(o) {
       if (it.type === 'stroke' && it.tool === 'road') { next.push(strokeToPath(it, 'road')); continue; }
       if (it.type === 'stroke' && it.tool === 'river') { next.push(strokeToPath(it, 'stream')); continue; }
       if (it.type === 'land' && it.shape === 'river') { next.push(strokeToPath(it, 'river')); continue; }
+      if (it.type === 'region') {
+        const d = regionDefaults(0);
+        if (!it.color) it.color = d.color;
+        if (it.fillOpacity == null) it.fillOpacity = 0.32;
+        if (!it.border) it.border = 'solid';
+        if (it.borderWidth == null) it.borderWidth = 2;
+        if (it.label == null) it.label = true;
+      }
       next.push(it);
     }
     l.items = next;
